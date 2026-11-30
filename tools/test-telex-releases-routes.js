@@ -154,16 +154,20 @@ test('filing: a server without the portal\'s table still files', async () => {
     assert.equal(r.body.release.shipmentReference, null);
 });
 
-test('deleting: whoever filed it or an admin; soft, audited, and the portal stops saying received', async () => {
+test('deleting: admin and standard users, whoever added it; soft, audited, and the portal stops saying received', async () => {
     const rules = [
-        [/^SELECT r\.id, r\.shipment_id, r\.supplier_name, r\.filename, r\.uploaded_by_email, r\.deleted_at FROM shipment_telex_releases/, [[{ id: 9, shipment_id: 61, supplier_name: SUPPLIER, filename: 'telex.pdf', uploaded_by_email: 'ops@us.com', deleted_at: null }]]],
+        [/^SELECT r\.id, r\.shipment_id, r\.supplier_name, r\.filename, r\.deleted_at FROM shipment_telex_releases/, [[{ id: 9, shipment_id: 61, supplier_name: SUPPLIER, filename: 'telex.pdf', deleted_at: null }]]],
         [/^UPDATE shipment_telex_releases SET deleted_at = UTC_TIMESTAMP\(\), deleted_by_email = \? WHERE id = \? AND deleted_at IS NULL/, [{ affectedRows: 1 }]],
         [/^UPDATE `jportal`\.telex_submissions SET status = 'void' WHERE release_id = \? AND status = 'received'/, [{ affectedRows: 1 }]],
     ];
+    const accountant = build(rules);
+    const no = await accountant.call('DELETE /api/v1/telex-releases/:id(\\d+)', { params: { id: '9' }, userEmail: 'accounts@us.com', userType: 'accountant' });
+    assert.deepEqual([no.status, no.body.code], [403, 'CANNOT_FILE']);
+    assert.equal(accountant.db.wrote(/^UPDATE/).length, 0);
+
     const other = build(rules);
-    assert.deepEqual(await other.call('DELETE /api/v1/telex-releases/:id(\\d+)', { params: { id: '9' }, userEmail: 'someone@us.com' }),
-        { status: 403, body: { code: 'NOT_YOURS', error: 'Only an admin, or whoever filed this telex release, can delete it.' } });
-    assert.equal(other.db.wrote(/^UPDATE/).length, 0);
+    assert.deepEqual(await other.call('DELETE /api/v1/telex-releases/:id(\\d+)', { params: { id: '9' }, userEmail: 'someone@us.com', userType: 'standard' }), { status: 200, body: { deleted: true } });
+    assert.deepEqual(other.db.wrote(/^UPDATE shipment_telex_releases/)[0].params, ['someone@us.com', 9]);
 
     const admin = build(rules);
     assert.deepEqual(await admin.call('DELETE /api/v1/telex-releases/:id(\\d+)', { params: { id: '9' }, userEmail: 'boss@us.com', userType: 'admin' }), { status: 200, body: { deleted: true } });

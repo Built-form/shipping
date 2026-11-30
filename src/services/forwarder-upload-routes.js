@@ -7,7 +7,8 @@
 //   GET    /api/v1/forwarder-uploads/:id/file     a five-minute link to the file, in the portal's bucket
 //   POST   /api/v1/forwarder-uploads/:id/accept   { preset? }  file it with the container
 //   POST   /api/v1/forwarder-uploads/:id/reject   { note }     send it back; the forwarder reads the note
-//   DELETE /api/v1/forwarder-documents/:id        remove a filed document (an admin, or whoever accepted or added it)
+//   DELETE /api/v1/forwarder-documents/:id        remove a filed document: a bill of lading, by anyone who may decide;
+//                                                 any other, by an admin or whoever accepted or added it
 // And the papers our team add for a forwarder themselves (2026-11-30):
 //   POST   /api/v1/shipments/:id/forwarder-documents
 //          { kind, forwarderId, filename, reference?, dataBase64 | s3Key }
@@ -204,6 +205,14 @@ async function readUploads(conn, shipmentId, duties, env = process.env) {
 
 const DOCUMENT_COLUMNS = `d.id, d.shipment_id, d.forwarder_id, d.forwarder_name, d.kind, d.reference, d.filename, d.public_url, d.content_type, d.file_size,
         d.forwarder_upload_id, d.uploaded_by_email, d.accepted_by_email, d.deleted_at, DATE_FORMAT(d.created_at, ${ISO}) AS created_at_iso`;
+/**
+ * Who may remove a filed document, of those who may decide: any of them a bill
+ * of lading (the user, 2026-11-30); any other kind, only an admin or whoever
+ * accepted it, or added it (our team's own have that in accepted_by_email).
+ * What the tab offers (`canRemove`) and what DELETE allows.
+ */
+const mayRemoveDocument = (d, actor) => Boolean(actor) && FC.mayDecide(actor.userType)
+    && (d.kind === 'bill_of_lading' || actor.userType === 'admin' || (Boolean(actor.email) && actor.email === d.accepted_by_email));
 const documentJson = (d, actor) => ({
     id: Number(d.id),
     kind: d.kind,
@@ -220,7 +229,7 @@ const documentJson = (d, actor) => ({
     uploadedByEmail: d.uploaded_by_email || null,
     acceptedByEmail: d.accepted_by_email || null,
     createdAt: d.created_at_iso || null,
-    canRemove: Boolean(actor) && (actor.userType === 'admin' || (Boolean(actor.email) && actor.email === d.accepted_by_email)),
+    canRemove: mayRemoveDocument(d, actor),
 });
 
 /** A container's filed forwarder documents (its bills of lading), newest first. */
@@ -745,8 +754,8 @@ function registerForwarderUploadRoutes(app, deps) {
     }));
 
     // ── DELETE /api/v1/forwarder-documents/:id ──────────────────────────────
-    // A filed document, removed (kept in the table, out of every list) by an admin or by
-    // whoever accepted or added it. 409, never 403, for anyone else who may decide.
+    // A filed document, removed (kept in the table, out of every list) by whoever
+    // mayRemoveDocument says. 409, never 403, for anyone else who may decide.
     app.delete('/api/v1/forwarder-documents/:id(\\d+)', route('DELETE /forwarder-documents/:id', async (req, res) => {
         mustDecide(req);
         const id = idOf(req);
@@ -755,7 +764,7 @@ function registerForwarderUploadRoutes(app, deps) {
             const [rows] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ?`, [id]);
             const doc = rows[0];
             if (!doc || doc.deleted_at) throw new Refusal(404, 'NOT_FOUND', null, 'Document not found.');
-            if (!(actor.userType === 'admin' || (actor.email && actor.email === doc.accepted_by_email))) {
+            if (!mayRemoveDocument(doc, actor)) {
                 throw new Refusal(409, 'NOT_YOURS_TO_REMOVE', { allowedNext: [] }, 'Only an admin, or whoever accepted or added this document, can remove it.');
             }
             await conn.query('UPDATE shipment_forwarder_documents SET deleted_at = UTC_TIMESTAMP(), deleted_by_email = ? WHERE id = ? AND deleted_at IS NULL', [actor.email || null, id]);

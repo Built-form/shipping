@@ -12,7 +12,7 @@
 //          { shipmentId, supplierName, filename, dataBase64, notes? }: our team
 //          file one themselves (PDF, PNG or JPEG, at most 15 MB).
 //   DELETE /api/v1/telex-releases/:id
-//          an admin, or whoever filed it. Soft.
+//          any filed release, whoever added it (admin and standard users). Soft.
 //   GET    /api/v1/telex-submissions[?status=all]
 //          what suppliers uploaded on the portal's Payments page: those waiting
 //          for us, or all of them. { data, unavailable } (unavailable: the
@@ -273,9 +273,9 @@ function registerTelexReleaseRoutes(app, deps) {
         const id = Number(req.params.id);
         const out = await withConnection(async (conn) => {
             const [rows] = await conn.query(
-                `SELECT r.id, r.shipment_id, r.supplier_name, r.filename, r.uploaded_by_email, r.deleted_at FROM shipment_telex_releases r WHERE r.id = ?`, [id]
+                `SELECT r.id, r.shipment_id, r.supplier_name, r.filename, r.deleted_at FROM shipment_telex_releases r WHERE r.id = ?`, [id]
             );
-            const row = rows[0] ? { ...rows[0], uploadedByEmail: rows[0].uploaded_by_email, deletedAt: rows[0].deleted_at } : null;
+            const row = rows[0] ? { ...rows[0], deletedAt: rows[0].deleted_at } : null;
             const no = T.deleteRefusal(row, actor);
             if (no) return { no };
             const [done] = await conn.query(

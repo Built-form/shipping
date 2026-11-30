@@ -1189,8 +1189,13 @@ test('tab: the bills of lading filed for the container, and who may remove each'
     let r = await build(baseRules({ documents })).call(TAB);
     assert.deepEqual(r.body.documents, [{
         id: 902, kind: 'bill_of_lading', source: 'portal', reference: null, forwarderId: 4, forwarderName: 'test2forwarder', filename: 'bl.pdf', url: 'https://po.example/forwarder-documents/x/bl.pdf', contentType: 'application/pdf', fileSize: 9,
-        uploadedByEmail: 'mei@fwd.example', acceptedByEmail: 'kim@us.com', createdAt: '2026-11-23T12:00:00Z', canRemove: false,
+        uploadedByEmail: 'mei@fwd.example', acceptedByEmail: 'kim@us.com', createdAt: '2026-11-23T12:00:00Z', canRemove: true,
     }]);
+    r = await build(baseRules({ documents })).call(TAB, { userType: 'accountant' });
+    assert.equal(r.body.documents[0].canRemove, false);
+    // A customs entry a colleague accepted is not theirs to remove.
+    r = await build(baseRules({ documents: [{ ...documents[0], kind: 'customs_entry' }] })).call(TAB);
+    assert.equal(r.body.keptDocuments[0].canRemove, false);
     r = await build(baseRules({ documents })).call(TAB, { userType: 'admin' });
     assert.equal(r.body.documents[0].canRemove, true);
     r = await build(baseRules({ documents })).call(TAB, { userEmail: 'kim@us.com' });

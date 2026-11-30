@@ -135,15 +135,15 @@ test('typeOf and s3KeyFor: the type is read from the bytes, the key is the bucke
     assert.equal(T.s3KeyFor('u', '../../etc/passwd', 'image/png'), 'telex-releases/u/etc_passwd.png');
 });
 
-test('deleteRefusal: an admin, or whoever filed it; never one already deleted', () => {
+test('deleteRefusal: whoever may file, whoever added it; never one already deleted', () => {
     const row = { id: 9, uploadedByEmail: 'ops@us.com', deletedAt: null };
     assert.equal(T.deleteRefusal(row, { userType: 'admin', email: 'boss@us.com' }), null);
-    assert.equal(T.deleteRefusal(row, { userType: 'standard', email: 'OPS@us.com ' }), null, 'the uploader, whatever the case');
-    assert.deepEqual(T.deleteRefusal(row, { userType: 'standard', email: 'other@us.com' }), { status: 403, code: 'NOT_YOURS', error: 'Only an admin, or whoever filed this telex release, can delete it.' });
+    assert.equal(T.deleteRefusal(row, { userType: 'standard', email: 'ops@us.com' }), null, 'their own');
+    assert.equal(T.deleteRefusal(row, { userType: 'standard', email: 'other@us.com' }), null, 'one a colleague filed');
+    assert.equal(T.deleteRefusal({ ...row, uploadedByEmail: 'factory@acme.example' }, { userType: 'standard', email: 'other@us.com' }), null, 'one accepted from the portal');
     assert.deepEqual(T.deleteRefusal(row, { userType: 'accountant', email: 'ops@us.com' }), { status: 403, code: 'CANNOT_FILE', error: 'Your role cannot file or delete a telex release: admin and standard users do.' });
     assert.deepEqual(T.deleteRefusal(null, { userType: 'admin', email: 'boss@us.com' }), { status: 404, code: 'NOT_FOUND', error: 'Telex release not found.' });
     assert.deepEqual(T.deleteRefusal({ ...row, deletedAt: '2026-11-16T00:00:00Z' }, { userType: 'admin', email: 'boss@us.com' }), { status: 404, code: 'NOT_FOUND', error: 'Telex release not found.' });
-    assert.deepEqual(T.deleteRefusal({ ...row, uploadedByEmail: null }, { userType: 'standard', email: '' }), { status: 403, code: 'NOT_YOURS', error: 'Only an admin, or whoever filed this telex release, can delete it.' });
 });
 
 test('decisionRefusal: a supplier\'s upload is accepted or sent back once, while it is open and its file has arrived', () => {

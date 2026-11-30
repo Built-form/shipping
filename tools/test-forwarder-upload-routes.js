@@ -529,24 +529,50 @@ test('file: a five-minute link to the forwarder\'s own file in the portal\'s buc
     }
 });
 
-test('a filed bill of lading is removed by an admin or by whoever accepted it, and by nobody else', async () => {
-    const doc = { id: 902, shipment_id: 1214, filename: 'bl.pdf', accepted_by_email: 'kim@us.com', deleted_at: null };
+test('a filed bill of lading is removed by any admin or standard user; a customs entry by an admin or whoever accepted it', async () => {
+    const doc = { id: 902, shipment_id: 1214, kind: 'bill_of_lading', filename: 'bl.pdf', accepted_by_email: 'kim@us.com', deleted_at: null };
+    const entry = { ...doc, kind: 'customs_entry', filename: 'entry.pdf' };
     let t = build({ documents: [doc], userType: 'admin' });
     let r = await t.call(DELETE_DOC, { params: { id: '902' } });
     assert.deepEqual(r, { status: 200, body: { ok: true, id: 902 } });
     assert.deepEqual(t.db.wrote(/^UPDATE shipment_forwarder_documents SET deleted_at/)[0].params, ['ops@us.com', 902]);
     assert.deepEqual(t.audits.map(a => [a.entityType, a.entityId, a.action]), [['shipment_forwarder_document', 902, 'delete']]);
 
-    t = build({ documents: [{ ...doc, accepted_by_email: 'ops@us.com' }] });
+    // A bill of lading a colleague accepted.
+    t = build({ documents: [doc] });
     assert.equal((await t.call(DELETE_DOC, { params: { id: '902' } })).status, 200);
 
-    t = build({ documents: [doc] });
+    t = build({ documents: [doc], userType: 'accountant' });
+    r = await t.call(DELETE_DOC, { params: { id: '902' } });
+    assert.deepEqual([r.status, r.body.code], [403, 'CANNOT_DECIDE']);
+    assert.equal(t.db.wrote(/^UPDATE shipment_forwarder_documents/).length, 0);
+
+    t = build({ documents: [{ ...entry, accepted_by_email: 'ops@us.com' }] });
+    assert.equal((await t.call(DELETE_DOC, { params: { id: '902' } })).status, 200);
+
+    t = build({ documents: [entry] });
     r = await t.call(DELETE_DOC, { params: { id: '902' } });
     assert.deepEqual([r.status, r.body.code], [409, 'NOT_YOURS_TO_REMOVE']);
     assert.equal(t.db.wrote(/^UPDATE shipment_forwarder_documents/).length, 0);
 
     t = build({ documents: [{ ...doc, deleted_at: new Date() }], userType: 'admin' });
     assert.equal((await t.call(DELETE_DOC, { params: { id: '902' } })).status, 404);
+});
+
+test('the same goes for what our team added: a bill of lading by anyone who may decide, any other by an admin or whoever added it', async () => {
+    const added = (kind, by) => ({ id: 903, shipment_id: 1214, kind, filename: 'paper.pdf', forwarder_upload_id: null, uploaded_by_email: by, accepted_by_email: by, deleted_at: null });
+    const remove = async (row, userType) => {
+        const t = build({ documents: [row], ...(userType ? { userType } : {}) });
+        const r = await t.call(DELETE_DOC, { params: { id: '903' } });
+        return [r.status, r.body.code ?? null, t.db.wrote(/^UPDATE shipment_forwarder_documents/).length];
+    };
+    assert.deepEqual(await remove(added('bill_of_lading', 'kim@us.com')), [200, null, 1]);
+    assert.deepEqual(await remove(added('bill_of_lading', 'kim@us.com'), 'accountant'), [403, 'CANNOT_DECIDE', 0]);
+    for (const kind of ['customs_draft', 'customs_entry', 'other']) {
+        assert.deepEqual(await remove(added(kind, 'kim@us.com')), [409, 'NOT_YOURS_TO_REMOVE', 0], kind);
+        assert.deepEqual(await remove(added(kind, 'ops@us.com')), [200, null, 1], kind);
+        assert.deepEqual(await remove(added(kind, 'kim@us.com'), 'admin'), [200, null, 1], kind);
+    }
 });
 
 test('where the portal\'s table is not on this server, a decision says so', async () => {

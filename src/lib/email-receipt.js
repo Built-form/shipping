@@ -21,6 +21,9 @@
 // (src/services/receipt-reminders.js). The ready-date reminders
 // ('ready_date_reminder', a 'portal' row with no action_url) are repeated by
 // their own sweep, every working day (src/services/ready-date-reminders.js).
+// The forwarder invoice reminder ('forwarder_invoice_reminder', the same kind
+// of row) is sent once and never repeated
+// (src/services/forwarder-invoice-reminders.js).
 //
 // The confirm button's link points at a PUBLIC, no-login endpoint (served by
 // the dedicated emailReceiptApi Lambda, src/handlers/email-receipt.js) keyed by
@@ -42,6 +45,7 @@ const crypto = require('crypto');
 const log = require('./logger');
 const { jportalSchema, isSourceMissing } = require('./jportal');
 const { confirmReceiptsSql: confirmReadyDateReceiptsSql } = require('./ready-date-reminders');
+const { confirmReceiptsSql: confirmForwarderInvoiceReceiptsSql } = require('./forwarder-invoice-reminders');
 
 const CONFIRM_VIA = ['email', 'portal', 'none'];
 
@@ -676,6 +680,10 @@ function portalSyncSteps(jp) {
         // (docs/ready-date-reminders.md): none of the lines they asked about
         // is waiting for a date any more. Also closes the chase.
         ['ready_dates_added', confirmReadyDateReceiptsSql()],
+        // The forwarder invoice reminder
+        // (docs/forwarder-invoice-reminders.md): that forwarder has an invoice
+        // on the portal for every container the email asked about.
+        ['forwarder_invoices_sent', confirmForwarderInvoiceReceiptsSql(jp)],
     ];
 }
 
@@ -729,7 +737,7 @@ async function syncPortalReceipts(conn, { maxAgeMs = PORTAL_SYNC_MS } = {}) {
     } catch (e) {
         // JPORTAL_DB_SCHEMA is not a plain identifier: nothing can be read.
         log.warn('[email-receipt] portal sync skipped', { error: e.message });
-        return { failed: ['po_viewed', 'signed_pi_viewed', 'request_viewed', 'request_pl_uploaded', 'request_ci_uploaded', 'artwork_ticked', 'file_opened', 'qc_availability_answered', 'qc_schedule_opened', 'quote_answered', 'payment_viewed', 'forwarder_payment_seen', 'freight_quote_answered', 'freight_booking_answered', 'freight_movements_priced', 'forwarder_container_answered', 'ready_dates_added', ...failed] };
+        return { failed: ['po_viewed', 'signed_pi_viewed', 'request_viewed', 'request_pl_uploaded', 'request_ci_uploaded', 'artwork_ticked', 'file_opened', 'qc_availability_answered', 'qc_schedule_opened', 'quote_answered', 'payment_viewed', 'forwarder_payment_seen', 'freight_quote_answered', 'freight_booking_answered', 'freight_movements_priced', 'forwarder_container_answered', 'ready_dates_added', 'forwarder_invoices_sent', ...failed] };
     }
     for (const [name, sql] of steps) await run(name, () => conn.query(sql));
     return { failed };

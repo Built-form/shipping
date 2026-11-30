@@ -33,7 +33,7 @@ The entry is also held against the container's documents, each the authority for
 | Check | Authority for | From |
 |---|---|---|
 | `codes` | commodity codes and duty | JFPRO, or the clearance instructions sent |
-| `bol` | cartons and gross weight | the suppliers' telex releases (`shipment_telex_releases`) and any bill of lading a forwarder sent, read by Gemini once and kept in `customs_document_reads` (migration `2026-11-30_10`; without the table they are read every time). Per supplier; a whole-container line when every supplier has one |
+| `bol` | cartons and gross weight | the suppliers' telex releases (`shipment_telex_releases`) and any bill of lading a forwarder sent, read by Gemini once and kept in `customs_document_reads` (migration `2026-11-30_10`; without the table they are read every time). Per supplier; a whole-container line when every supplier has one. **Each bill of lading counts once, by its number**: the same one is often on file as both the supplier's telex release and the forwarder's copy. The copy used prints a gross weight, else is the telex release, else is the newest; copies that disagree are said on the line, which is then never ticked |
 | `invoices` | value of the goods | the commercial invoices as the INVOICES tab read them (`shipment_payment_documents.extract_json`): goods + other charges, less factory QC sample lines (`_FQC`), against the entry's items that cite the invoice's number (else that supplier's items) |
 | `freight` | shipping cost | the freight invoice (a read invoice with a `freight` charge and no lines), else the freight on the Payments page: the entry's addition in that currency must be the ocean freight or the whole invoice |
 
