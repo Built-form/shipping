@@ -116,14 +116,16 @@ function s3KeyFor(uuid, filename, contentType) {
     return `telex-releases/${uuid}/${safe}`;
 }
 
-/** null when this user may delete the filed release, else the refusal. */
-function deleteRefusal(row, { userType, email }) {
+/**
+ * null when this user may delete the filed release, else the refusal. Whoever
+ * may file one may delete one, whoever added it (the user, 2026-11-30): on a
+ * release accepted from the portal the uploader is the supplier, so an
+ * uploader's rule left it to admins alone.
+ */
+function deleteRefusal(row, { userType }) {
     if (!mayFile(userType)) return CANNOT_FILE();
     if (!row || row.deletedAt) return refusal(404, 'NOT_FOUND', 'Telex release not found.');
-    const me = String(email || '').trim().toLowerCase();
-    const theirs = String(row.uploadedByEmail || '').trim().toLowerCase();
-    if (userType === 'admin' || (me && me === theirs)) return null;
-    return refusal(403, 'NOT_YOURS', 'Only an admin, or whoever filed this telex release, can delete it.');
+    return null;
 }
 
 /** A note as it is stored and shown to the supplier: one line, at most 500 characters. */

@@ -292,7 +292,7 @@ On the container's page a forwarder uploads its **invoice**, **proof-of-loading 
 | `GET /api/v1/forwarder-uploads/:id/file` | `{ url, filename, contentType, expiresIn }`: a 300-second link to the file as the forwarder sent it, in the portal's bucket |
 | `POST /api/v1/forwarder-uploads/:id/accept` `{ preset? }` | files it (below). `{ filed: { as, id }, upload, replayed }` |
 | `POST /api/v1/forwarder-uploads/:id/reject` `{ note }` | sends it back (3 to 500 characters). Allowed on a file whose container is no longer its forwarder's (a dismissal) |
-| `DELETE /api/v1/forwarder-documents/:id` | removes a filed bill of lading: an admin, or whoever accepted it (`409 NOT_YOURS_TO_REMOVE` otherwise, never a 403) |
+| `DELETE /api/v1/forwarder-documents/:id` | removes a filed document (soft). A **bill of lading**: any admin or standard user (since 2026-11-30). A customs draft or entry: an admin, or whoever accepted it (`409 NOT_YOURS_TO_REMOVE` for another standard user). `403 CANNOT_DECIDE` for every other role. The forwarder's upload stays `received`; ShipLine shows an accepted bill of lading whose `filedId` is no longer among the kept documents as REMOVED |
 
 **Accepting**, in the order the telex release's accept taught us:
 

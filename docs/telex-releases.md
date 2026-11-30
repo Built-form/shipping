@@ -63,7 +63,7 @@ All under the greedy `/api/v1/{proxy+}` route. Filing, deleting, accepting and s
 |---|---|
 | `GET /api/v1/telex-releases?shipmentId=N` | the shipment's suppliers, each with its state, its filed releases and the supplier's upload (above). `404 NO_SUCH_SHIPMENT` |
 | `POST /api/v1/telex-releases` | `{ shipmentId, supplierName, filename, dataBase64, notes? }`: file one ourselves. `201 { release }` |
-| `DELETE /api/v1/telex-releases/:id` | an admin, or whoever filed it (`403 NOT_YOURS`) |
+| `DELETE /api/v1/telex-releases/:id` | deletes a filed release (soft), whoever added it. Admin and standard users, since 2026-11-30 |
 | `GET /api/v1/telex-submissions[?status=all]` | suppliers' uploads: those waiting for us, or all. `{ data, unavailable, canFile }` |
 | `GET /api/v1/telex-submissions/:id/file` | a five-minute link to the supplier's file |
 | `POST /api/v1/telex-submissions/:id/accept` | files it. `{ release, submission, replayed }` |

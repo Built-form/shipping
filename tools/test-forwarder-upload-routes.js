@@ -528,18 +528,28 @@ test('file: a five-minute link to the forwarder\'s own file in the portal\'s buc
     }
 });
 
-test('a filed bill of lading is removed by an admin or by whoever accepted it, and by nobody else', async () => {
-    const doc = { id: 902, shipment_id: 1214, filename: 'bl.pdf', accepted_by_email: 'kim@us.com', deleted_at: null };
+test('a filed bill of lading is removed by any admin or standard user; a customs entry by an admin or whoever accepted it', async () => {
+    const doc = { id: 902, shipment_id: 1214, kind: 'bill_of_lading', filename: 'bl.pdf', accepted_by_email: 'kim@us.com', deleted_at: null };
+    const entry = { ...doc, kind: 'customs_entry', filename: 'entry.pdf' };
     let t = build({ documents: [doc], userType: 'admin' });
     let r = await t.call(DELETE_DOC, { params: { id: '902' } });
     assert.deepEqual(r, { status: 200, body: { ok: true, id: 902 } });
     assert.deepEqual(t.db.wrote(/^UPDATE shipment_forwarder_documents SET deleted_at/)[0].params, ['ops@us.com', 902]);
     assert.deepEqual(t.audits.map(a => [a.entityType, a.entityId, a.action]), [['shipment_forwarder_document', 902, 'delete']]);
 
-    t = build({ documents: [{ ...doc, accepted_by_email: 'ops@us.com' }] });
+    // A bill of lading a colleague accepted.
+    t = build({ documents: [doc] });
     assert.equal((await t.call(DELETE_DOC, { params: { id: '902' } })).status, 200);
 
-    t = build({ documents: [doc] });
+    t = build({ documents: [doc], userType: 'accountant' });
+    r = await t.call(DELETE_DOC, { params: { id: '902' } });
+    assert.deepEqual([r.status, r.body.code], [403, 'CANNOT_DECIDE']);
+    assert.equal(t.db.wrote(/^UPDATE shipment_forwarder_documents/).length, 0);
+
+    t = build({ documents: [{ ...entry, accepted_by_email: 'ops@us.com' }] });
+    assert.equal((await t.call(DELETE_DOC, { params: { id: '902' } })).status, 200);
+
+    t = build({ documents: [entry] });
     r = await t.call(DELETE_DOC, { params: { id: '902' } });
     assert.deepEqual([r.status, r.body.code], [409, 'NOT_YOURS_TO_REMOVE']);
     assert.equal(t.db.wrote(/^UPDATE shipment_forwarder_documents/).length, 0);

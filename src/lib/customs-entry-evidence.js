@@ -46,6 +46,41 @@ const exactRef = (a, b) => Boolean(alnum(a)) && alnum(a) === alnum(b);
 /** One reference inside the other ("PO_00337J 00338J00302J 20260720" as the entry runs it together): only for long ones. */
 const looseRef = (a, b) => { const x = alnum(a); const y = alnum(b); return Math.min(x.length, y.length) >= 6 && (x.includes(y) || y.includes(x)); };
 
+/** Whether two copies of one bill of lading print different packages, weight or container. */
+function copiesDiffer(a, b) {
+    const boxes = x => x.read.containerNumbers.map(alnum).filter(Boolean);
+    return a.read.packages !== b.read.packages
+        || (a.read.grossKg !== null && b.read.grossKg !== null && !within(a.read.grossKg, b.read.grossKg, KG))
+        || (boxes(a).length > 0 && boxes(b).length > 0 && !boxes(a).some(c => boxes(b).includes(c)));
+}
+/**
+ * Each bill of lading once, by its number: the same one is often on file twice,
+ * as the supplier's telex release and as the forwarder's copy, and adding both
+ * doubles its figures. The copy that counts: one that prints a gross weight,
+ * then a telex release, then the newest. One with no number is never taken for
+ * a copy of another.
+ * → { counted, conflicts }: conflicts are the copies that do not say what the counted one does.
+ */
+function eachOnce(list) {
+    const byNumber = new Map();
+    for (const b of list) {
+        const number = alnum(b.read.blNumber) || `?${b.id}`;
+        if (!byNumber.has(number)) byNumber.set(number, []);
+        byNumber.get(number).push(b);
+    }
+    const standing = b => (b.read.grossKg !== null ? 2 : 0) + (b.source === 'telex' ? 1 : 0);
+    const counted = [];
+    const conflicts = [];
+    for (const copies of byNumber.values()) {
+        const kept = copies.reduce((best, b) => (standing(b) >= standing(best) ? b : best));
+        counted.push(kept);
+        for (const copy of copies) if (copy !== kept && copiesDiffer(kept, copy)) conflicts.push({ kept, copy });
+    }
+    return { counted, conflicts };
+}
+const copyText = b => `${b.filename} (${b.source === 'telex' ? 'telex release' : 'forwarder’s copy'}): ${b.read.packages} packages, ${b.read.grossKg ?? '?'} kg${b.read.containerNumbers.length ? `, container ${b.read.containerNumbers.join(', ')}` : ''}`;
+const conflictText = ({ kept, copy }) => `Two copies of ${kept.read.blNumber} do not agree. Used here: ${copyText(kept)}. Not used: ${copyText(copy)}.`;
+
 const statusOf = (lines, complete) => (!lines.length ? 'none' : lines.some(l => l.ok === false) ? 'differs' : complete && lines.every(l => l.ok === true) ? 'ok' : 'partial');
 
 /**
@@ -162,16 +197,21 @@ function evidenceChecks({ entry, rows, groups, evidence }) {
     const read = bols.filter(b => b.read && b.read.packages !== null);
     const unread = bols.filter(b => !read.includes(b));
     const bySupplier = new Map();
+    // A supplier's telex release names its supplier; a forwarder's bill of lading is matched by its shipper.
+    const ownKey = b => suppliersOnEntry.find(k => sameSupplier(k, b.supplier)) || suppliersOnEntry.find(k => sameSupplier(k, b.read.shipper)) || null;
     for (const b of read) {
-        // A supplier's telex release names its supplier; a forwarder's bill of lading is matched by its shipper.
-        const key = suppliersOnEntry.find(k => sameSupplier(k, b.supplier)) || suppliersOnEntry.find(k => sameSupplier(k, b.read.shipper)) || `?${b.id}`;
+        // One that cannot be matched itself goes with another copy of it that can.
+        const key = ownKey(b)
+            || read.filter(x => x !== b && exactRef(x.read.blNumber, b.read.blNumber)).map(ownKey).find(Boolean)
+            || `?${alnum(b.read.blNumber) || b.id}`;
         if (!bySupplier.has(key)) bySupplier.set(key, []);
         bySupplier.get(key).push(b);
     }
     const ourContainers = entry.containerNumbers.map(alnum).filter(Boolean);
     const bolLines = [];
     const quantityVouched = new Set();
-    for (const [key, list] of bySupplier) {
+    for (const [key, copies] of bySupplier) {
+        const { counted: list, conflicts } = eachOnce(copies);
         const its = key.startsWith('?') ? [] : entry.items.filter(i => supplierKey(itemSupplier.get(i.itemNo).supplier) === key);
         const packages = sumOf(list.map(b => b.read.packages), 0);
         const gross = sumOf(list.map(b => b.read.grossKg), 3);
@@ -182,12 +222,14 @@ function evidenceChecks({ entry, rows, groups, evidence }) {
         const notes = [];
         if (!its.length) notes.push('No item on the entry could be tied to this bill of lading’s shipper.');
         for (const b of elsewhere) notes.push(`${b.read.blNumber || b.filename} is for container ${b.read.containerNumbers.join(', ')}, not the entry’s.`);
-        const ok = elsewhere.length ? false : okPackages === false || okGross === false ? false : okPackages === true && okGross === true ? true : null;
+        for (const c of conflicts) notes.push(conflictText(c));
+        // Copies that disagree settle nothing: not a tick, and not a word for the entry over our records.
+        const ok = elsewhere.length ? false : okPackages === false || okGross === false ? false : okPackages === true && okGross === true && !conflicts.length ? true : null;
         const supplier = key.startsWith('?') ? (list[0].read.shipper || list[0].supplier || 'Unknown shipper') : nameOf(key);
         if (ok === true) quantityVouched.add(key);
         if (ok === false) reasons.push(`Bill of lading ${list.map(b => b.read.blNumber || b.filename).join(', ')} (${supplier}): ${packages ?? '?'} packages, ${gross ?? '?'} kg; the entry declares ${declared.packages ?? '?'} packages, ${declared.gross ?? '?'} kg for that supplier.`);
         bolLines.push({
-            key: `bol:${key}`, label: list.map(b => b.read.blNumber || b.filename).join(', '), sub: supplier, document: list.map(b => b.filename).join(', '), items: its.map(i => i.itemNo), ok,
+            key: `bol:${key}`, label: list.map(b => b.read.blNumber || b.filename).join(', '), sub: supplier, document: copies.map(b => b.filename).join(', '), items: its.map(i => i.itemNo), ok,
             figures: [
                 { name: 'Packages', entry: declared.packages, theirs: packages, unit: null, ok: okPackages, delta: declared.packages !== null && packages !== null ? declared.packages - packages : null },
                 { name: 'Gross kg', entry: declared.gross, theirs: gross, unit: 'kg', ok: okGross, delta: declared.gross !== null && gross !== null ? round(declared.gross - gross, 3) : null },
@@ -198,17 +240,18 @@ function evidenceChecks({ entry, rows, groups, evidence }) {
     const without = suppliersOnEntry.filter(k => !bySupplier.has(k));
     const allCovered = read.length > 0 && without.length === 0 && ![...bySupplier.keys()].some(k => k.startsWith('?'));
     if (allCovered && bySupplier.size > 1) {
-        const packages = sumOf(read.map(b => b.read.packages), 0);
-        const gross = sumOf(read.map(b => b.read.grossKg), 3);
+        const { counted, conflicts } = eachOnce(read);
+        const packages = sumOf(counted.map(b => b.read.packages), 0);
+        const gross = sumOf(counted.map(b => b.read.grossKg), 3);
         const okPackages = entry.totalPackages === null || packages === null ? null : entry.totalPackages === packages;
         const okGross = entry.totalGrossKg === null || gross === null ? null : within(entry.totalGrossKg, gross, KG);
         bolLines.push({
-            key: 'bol:total', label: 'All bills of lading', sub: 'Whole container', document: null, items: [], ok: okPackages === false || okGross === false ? false : okPackages && okGross ? true : null,
+            key: 'bol:total', label: 'All bills of lading', sub: 'Whole container', document: null, items: [], ok: okPackages === false || okGross === false ? false : okPackages && okGross && !conflicts.length ? true : null,
             figures: [
                 { name: 'Packages', entry: entry.totalPackages, theirs: packages, unit: null, ok: okPackages, delta: entry.totalPackages !== null && packages !== null ? entry.totalPackages - packages : null },
                 { name: 'Gross kg', entry: entry.totalGrossKg, theirs: gross, unit: 'kg', ok: okGross, delta: entry.totalGrossKg !== null && gross !== null ? round(entry.totalGrossKg - gross, 3) : null },
             ],
-            notes: [],
+            notes: conflicts.map(conflictText),
         });
     }
     const bolNotes = [];
