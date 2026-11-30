@@ -892,6 +892,21 @@ test('uploads: where our team\'s copy lives: the kind\'s own folder, a random pa
     assert.throws(() => FC.filedKeyFor({ kind: 'invoice', random: UUID, filename: 'a.zip', contentType: 'application/zip' }), /type/);
 });
 
+test('a document our team add themselves: which kinds, where it is kept, and which address may be registered (2026-11-30)', () => {
+    assert.deepEqual([...FC.STAFF_DOCUMENT_KINDS], ['bill_of_lading', 'customs_draft', 'customs_entry', 'other']);
+    // The folder the portal's role may read, whatever the kind: a bill of lading is given out from it.
+    const key = FC.staffKeyFor({ random: UUID, filename: 'B/L 339', contentType: 'image/jpeg' });
+    assert.equal(key, `forwarder-documents/${UUID}/B_L_339.jpg`);
+    assert.equal(FC.isStaffKey(key), true);
+    assert.throws(() => FC.staffKeyFor({ random: 'x', filename: 'a.pdf', contentType: 'application/pdf' }), /random/);
+    // [key]: a list of one reads as its text, so a pattern alone would take it.
+    for (const bad of [null, undefined, '', 7, [key], `container-photos/${UUID}/a.jpg`, `forwarder-documents/${UUID}/../a.pdf`, `forwarder-documents/${UUID}/`, `x/forwarder-documents/${UUID}/a.pdf`, `forwarder-documents/${UUID}/a.pdf\n`, 'forwarder-documents/1/a.pdf']) {
+        assert.equal(FC.isStaffKey(bad), false, JSON.stringify(bad));
+    }
+    // A forwarder still cannot send "other" on the portal.
+    assert.equal(FC.kindAllowed('other', ['freight', 'delivery', 'customs']), false);
+});
+
 test('uploads: where one stands for our team', () => {
     assert.equal(FC.uploadReviewState(upload()), 'open');
     assert.equal(FC.uploadReviewState(upload({ review_status: 'received' })), 'received');

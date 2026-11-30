@@ -90,7 +90,8 @@ function build({ row = UPLOAD(), shipment = SHIPMENT(), bookings = [], forwarder
             s3Calls.push({ kind, input: cmd.input });
             if (kind === 'GetObjectCommand') {
                 if (!object) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
-                return { ContentLength: object.length ?? object.bytes.length, Body: { transformToByteArray: async () => object.bytes, destroy() {} } };
+                if (object.error) throw object.error;
+                return { ContentLength: object.length ?? object.bytes.length, ContentType: object.type, Body: { transformToByteArray: async () => object.bytes, destroy() {} } };
             }
             if (kind === 'PutObjectCommand') return {};
             throw new Error(`unexpected S3 command ${kind}`);
@@ -600,4 +601,181 @@ test('a customs entry is decided only by a ShipLine that names its kind', async 
         assert.deepEqual(await t.call(ACCEPT, { body }), { status: 409, body: refusal('CLIENT_TOO_OLD', ['reload']) });
         assert.deepEqual(await t.call(REJECT, { body: { note: 'Wrong container', ...body } }), { status: 409, body: refusal('CLIENT_TOO_OLD', ['reload']) });
     }
+});
+
+// ── a document our team file for a forwarder (2026-11-30) ────────────────
+
+const ADD = 'POST /api/v1/shipments/:id(\\d+)/forwarder-documents';
+const ADD_URL = 'POST /api/v1/forwarder-documents/upload-url';
+const STAGED = 'forwarder-documents/3f2c9a40-1b7d-4c1e-9f51-0a2b3c4d5e6f/scan.pdf';
+const MB = 1024 * 1024;
+const padded = (bytes, length) => Buffer.concat([bytes, Buffer.alloc(length - bytes.length)]);
+
+function buildAdd({ shipments = [{ id: 1214, reference: '339' }], forwarder = [{ id: 3, name: 'DCG' }], dupes = [], afterLock = null, ...over } = {}) {
+    const t = build({
+        documents: [{ id: 902, shipment_id: 1214, forwarder_id: 3, forwarder_name: 'DCG', kind: 'bill_of_lading', reference: null, filename: 'bl.pdf', public_url: 'https://po.example/x', content_type: 'application/pdf', file_size: PDF.length, forwarder_upload_id: null, uploaded_by_email: 'ops@us.com', accepted_by_email: 'ops@us.com', deleted_at: null, created_at_iso: '2026-11-30T13:00:00Z' }],
+        rules: [
+            [/^SELECT id, reference FROM shipments WHERE id = \? AND deleted_at IS NULL AND merged_into_id IS NULL( FOR UPDATE)?$/, () => [shipments]],
+            [/^SELECT id, name FROM forwarders WHERE id = \? AND deleted_at IS NULL$/, () => [forwarder]],
+            [/^SELECT id FROM shipment_forwarder_documents WHERE shipment_id = \? AND deleted_at IS NULL AND kind = \? AND filename = \? AND file_size = \? LIMIT 1$/,
+                () => [(afterLock && t.db.asked.some(a => a.sql === 'BEGIN') ? afterLock : dupes).map(id => ({ id }))]],
+        ],
+        ...over,
+    });
+    return { ...t, add: (body, req = {}) => t.call(ADD, { params: { id: '1214' }, body, ...req }) };
+}
+const BL = (over = {}) => ({ kind: 'bill_of_lading', forwarderId: 3, filename: ' B/L 339.pdf ', dataBase64: PDF.toString('base64'), ...over });
+const wroteNothing = (t) => {
+    assert.equal(t.db.wrote(/^INSERT INTO/).length, 0);
+    assert.equal(t.s3Calls.filter(c => c.kind === 'PutObjectCommand').length, 0);
+    assert.deepEqual(t.audits, []);
+};
+
+test('add: a role that may not decide is refused before anything is read', async () => {
+    for (const [route, body] of [[ADD, BL()], [ADD_URL, { filename: 'a.pdf', contentType: 'application/pdf' }]]) {
+        const t = buildAdd({ userType: 'accountant' });
+        const r = await t.call(route, { params: { id: '1214' }, body });
+        assert.deepEqual([r.status, r.body.code], [403, 'CANNOT_DECIDE'], route);
+        assert.equal(t.db.asked.length, 0);
+        assert.deepEqual([t.s3Calls, t.signedFor], [[], []]);
+    }
+});
+
+test('add a bill of lading: put in the forwarder documents\' folder and filed under the forwarder, with no portal upload behind it', async () => {
+    const t = buildAdd();
+    const r = await t.add(BL({ dataBase64: `data:application/pdf;base64,${PDF.toString('base64')}` }));
+    assert.equal(r.status, 201);
+    assert.deepEqual([r.body.document.id, r.body.document.source, r.body.document.forwarderName, r.body.document.canRemove], [902, 'staff', 'DCG', true]);
+    assert.deepEqual(t.s3Calls.map(c => c.kind), ['PutObjectCommand']);
+    const put = t.s3Calls[0].input;
+    assert.deepEqual([put.Bucket, put.ContentType, put.ContentDisposition], ['po-bucket', 'application/pdf', 'inline; filename="B_L_339.pdf"']);
+    assert.match(put.Key, /^forwarder-documents\/[0-9a-f-]{36}\/B_L_339\.pdf$/);
+    assert.match(put.Key, UUID_KEY);
+    assert.ok(put.Body.equals(PDF));
+    const [ins] = t.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
+    assert.match(ins.sql, /\(shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, reference, filename, s3_key, public_url, content_type, file_size, forwarder_upload_id, uploaded_by_email, accepted_by_email\) VALUES \(\?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, NULL, \?, \?\)$/);
+    assert.deepEqual(ins.params, [1214, '339', 3, 'DCG', 'bill_of_lading', null, 'B/L 339.pdf', put.Key, `https://po.example/${put.Key}`, 'application/pdf', PDF.length, 'ops@us.com', 'ops@us.com']);
+    assert.deepEqual(t.audits, [{
+        entityType: 'shipment_forwarder_document', entityId: 902, action: 'create', before: null,
+        after: { shipmentId: 1214, forwarderId: 3, kind: 'bill_of_lading', filename: 'B/L 339.pdf', fileSize: PDF.length, source: 'staff' },
+        userEmail: 'ops@us.com',
+    }]);
+    // The portal's tables are not touched: nobody sent this there.
+    assert.equal(t.db.wrote(/jportal/).length, 0);
+});
+
+test('add: the container is locked first, then asked for a duplicate again, and the file is put before that', async () => {
+    const t = buildAdd();
+    await t.add(BL());
+    const sql = sqlOf(t);
+    const begin = sql.indexOf('BEGIN');
+    assert.match(sql[begin + 1], /^SELECT id, reference FROM shipments .* FOR UPDATE$/);
+    assert.ok(sql.slice(begin).some(s => /^SELECT id FROM shipment_forwarder_documents/.test(s)));
+    assert.ok(sql.slice(begin).indexOf('COMMIT') > 0);
+    // Filed by someone else between the first look and the lock: refused, nothing filed.
+    const raced = buildAdd({ afterLock: [55] });
+    const r = await raced.add(BL());
+    assert.deepEqual(r, { status: 409, body: refusal('DUPLICATE_DOCUMENT', [], { existingId: 55 }) });
+    assert.equal(raced.db.wrote(/^INSERT INTO/).length, 0);
+    assert.equal(sqlOf(raced).at(-1), 'ROLLBACK');
+});
+
+test('add a customs entry: its MRN is required and kept in its one form; no other kind keeps a reference', async () => {
+    const t = buildAdd();
+    assert.equal((await t.add(BL({ kind: 'customs_entry', reference: ' 26gb1a2b-3c4d5e6f7g ' }))).status, 201);
+    assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params[5], MRN);
+    assert.equal(t.audits[0].after.reference, MRN);
+    for (const reference of [undefined, null, '', 'see attached', '26GB1A2B3C4D5E6F7', 26]) {
+        const no = buildAdd();
+        const r = await no.add(BL({ kind: 'customs_entry', reference }));
+        assert.deepEqual([r.status, r.body.code, r.body.field], [400, 'MRN_REQUIRED', 'reference'], String(reference));
+        wroteNothing(no);
+    }
+    for (const kind of ['bill_of_lading', 'customs_draft', 'other']) {
+        const other = buildAdd();
+        assert.equal((await other.add(BL({ kind, reference: MRN }))).status, 201, kind);
+        const [ins] = other.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
+        assert.deepEqual([ins.params[4], ins.params[5]], [kind, null]);
+        assert.ok(!('reference' in other.audits[0].after));
+    }
+});
+
+test('add: what is missing or wrong is refused with the field, and nothing is put or filed', async () => {
+    const cases = [
+        [BL({ kind: 'invoice' }), 400, 'BAD_FIELD', 'kind'],
+        [BL({ kind: 'loading_photo' }), 400, 'BAD_FIELD', 'kind'],
+        [BL({ kind: undefined }), 400, 'BAD_FIELD', 'kind'],
+        [BL({ kind: 'constructor' }), 400, 'BAD_FIELD', 'kind'],
+        [BL({ filename: '  ' }), 400, 'BAD_FIELD', 'filename'],
+        [BL({ forwarderId: null }), 400, 'BAD_FIELD', 'forwarderId'],
+        [BL({ forwarderId: 'DCG' }), 400, 'BAD_FIELD', 'forwarderId'],
+        [BL({ dataBase64: undefined }), 400, 'BAD_FIELD', 'dataBase64'],
+        [BL({ dataBase64: undefined, s3Key: 'shipment-payments/3f2c9a40-1b7d-4c1e-9f51-0a2b3c4d5e6f/a.pdf' }), 400, 'BAD_FIELD', 'dataBase64'],
+        [BL({ dataBase64: undefined, s3Key: 'forwarder-documents/3f2c9a40-1b7d-4c1e-9f51-0a2b3c4d5e6f/../a.pdf' }), 400, 'BAD_FIELD', 'dataBase64'],
+        [BL({ dataBase64: Buffer.from('PK zip').toString('base64') }), 400, 'FILE_NOT_ITS_TYPE', undefined],
+        [BL({ dataBase64: padded(PDF, 4 * MB + 1).toString('base64') }), 413, 'FILE_TOO_LARGE', undefined],
+    ];
+    for (const [body, status, code, field] of cases) {
+        const t = buildAdd();
+        const r = await t.add(body);
+        assert.deepEqual([r.status, r.body.code, r.body.field], [status, code, field], `${code} ${field}`);
+        wroteNothing(t);
+    }
+    // 4 MB exactly is taken in the request.
+    assert.equal((await buildAdd().add(BL({ dataBase64: padded(PDF, 4 * MB).toString('base64') }))).status, 201);
+});
+
+test('add: refused for a container or forwarder that is not there, and for a file already on the container', async () => {
+    let t = buildAdd({ shipments: [] });
+    let r = await t.add(BL());
+    assert.deepEqual([r.status, r.body.code], [404, 'NO_SUCH_SHIPMENT']);
+    wroteNothing(t);
+    t = buildAdd({ forwarder: [] });
+    r = await t.add(BL());
+    assert.deepEqual(r, { status: 409, body: refusal('NO_SUCH_FORWARDER', ['reload']) });
+    wroteNothing(t);
+    t = buildAdd({ dupes: [44] });
+    r = await t.add(BL());
+    assert.deepEqual(r, { status: 409, body: refusal('DUPLICATE_DOCUMENT', [], { existingId: 44 }) });
+    wroteNothing(t);
+    assert.deepEqual(t.db.wrote(/^SELECT id FROM shipment_forwarder_documents/)[0].params, [1214, 'bill_of_lading', 'B/L 339.pdf', PDF.length]);
+});
+
+test('add a bigger file: a signed address in the same folder for one type, then filed from there with no second copy', async () => {
+    const signed = buildAdd();
+    const r = await signed.call(ADD_URL, { body: { filename: 'B/L scan.pdf', contentType: 'application/pdf' } });
+    assert.equal(r.status, 201);
+    assert.match(r.body.s3Key, /^forwarder-documents\/[0-9a-f-]{36}\/B_L_scan\.pdf$/);
+    assert.deepEqual([r.body.uploadUrl, r.body.uploadHeaders, r.body.maxBytes], [`https://signed.example/${r.body.s3Key}`, { 'Content-Type': 'application/pdf' }, 15 * MB]);
+    assert.deepEqual(signed.signedFor, [{ Bucket: 'po-bucket', Key: r.body.s3Key, ContentType: 'application/pdf' }]);
+    for (const [body, field] of [[{ filename: '', contentType: 'application/pdf' }, 'filename'], [{ filename: 'a.zip', contentType: 'application/zip' }, 'contentType'], [{ filename: 'a.pdf' }, 'contentType']]) {
+        const bad = buildAdd();
+        const no = await bad.call(ADD_URL, { body });
+        assert.deepEqual([no.status, no.body.code, no.body.field, bad.signedFor.length], [400, 'BAD_FIELD', field, 0]);
+    }
+
+    const bytes = padded(PDF, 5 * MB);
+    const t = buildAdd({ object: { bytes, type: 'application/pdf' } });
+    assert.equal((await t.add(BL({ dataBase64: undefined, s3Key: STAGED }))).status, 201);
+    assert.deepEqual(t.s3Calls.map(c => [c.kind, c.input.Bucket, c.input.Key]), [['GetObjectCommand', 'po-bucket', STAGED]]);
+    const [ins] = t.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
+    assert.deepEqual(ins.params.slice(7, 11), [STAGED, `https://po.example/${STAGED}`, 'application/pdf', 5 * MB]);
+});
+
+test('add a bigger file: refused when it never arrived, is over 15 MB, or is not the type it is stored as', async () => {
+    const staged = BL({ dataBase64: undefined, s3Key: STAGED });
+    for (const [object, status, code] of [
+        [null, 409, 'NOT_UPLOADED'],
+        [{ bytes: PDF, length: 15 * MB + 1, type: 'application/pdf' }, 413, 'FILE_TOO_LARGE'],
+        [{ bytes: JPG, type: 'application/pdf' }, 400, 'FILE_NOT_ITS_TYPE'],
+        [{ bytes: Buffer.from('PK zip'), type: 'application/pdf' }, 400, 'FILE_NOT_ITS_TYPE'],
+    ]) {
+        const t = buildAdd({ object });
+        const r = await t.add(staged);
+        assert.deepEqual([r.status, r.body.code], [status, code]);
+        wroteNothing(t);
+    }
+    // A fault of ours is not "never arrived".
+    const t = buildAdd({ object: { error: Object.assign(new Error('SlowDown'), { name: 'SlowDown' }) } });
+    assert.equal((await t.add(staged)).status, 500);
 });

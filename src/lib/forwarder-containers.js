@@ -865,9 +865,35 @@ const FILED_NAME_MAX = 120;
 function filedKeyFor({ kind, random, filename, contentType }) {
     const folder = FILED_FOLDERS[kind];
     if (!folder) throw new Error('filedKeyFor: not a kind a forwarder uploads');
-    if (typeof random !== 'string' || !UUID_RE.test(random)) throw new Error('filedKeyFor: random must be a lower-case uuid');
+    return keyIn(folder, { random, filename, contentType });
+}
+
+// ── documents our team add for a forwarder (2026-11-30) ──────────────────
+//
+// A bill of lading or a customs paper a forwarder emailed us, filed by our team
+// as if it had been accepted from the portal: a shipment_forwarder_documents row
+// with no upload behind it (forwarder_upload_id NULL is what says so). `other` is
+// any other paper of theirs (an arrival notice, a delivery order): only our team
+// can add one. An invoice and loading photos have their own uploads (the INVOICES
+// and PHOTOS tabs).
+const STAFF_DOCUMENT_KINDS = Object.freeze(['bill_of_lading', 'customs_draft', 'customs_entry', 'other']);
+const STAFF_DOCUMENT_MAX_BYTES = 15 * MB;
+// base64 in a JSON body, under the gateway's 6 MB cap (as packing-list-routes.js). A
+// bigger file is put at a signed address first.
+const STAFF_INLINE_MAX_BYTES = 4 * MB;
+const STAFF_FOLDER = 'forwarder-documents';
+const STAFF_KEY_RE = new RegExp(`^${STAFF_FOLDER}/${UUID_RE.source.slice(1, -1)}/[A-Za-z0-9._-]+$`);
+
+/** Where a document our team add is kept: the forwarder documents' folder, which is one the portal's role may read. */
+const staffKeyFor = ({ random, filename, contentType }) => keyIn(STAFF_FOLDER, { random, filename, contentType });
+/** An address staffKeyFor made, and so one that may be registered after a signed upload. */
+const isStaffKey = key => typeof key === 'string' && STAFF_KEY_RE.test(key);
+
+/** `<folder>/<random>/<a clean name with the type's extension>`. */
+function keyIn(folder, { random, filename, contentType }) {
+    if (typeof random !== 'string' || !UUID_RE.test(random)) throw new Error('keyIn: random must be a lower-case uuid');
     const ext = UPLOAD_EXTENSIONS[contentType];
-    if (!ext) throw new Error('filedKeyFor: not a type a forwarder uploads');
+    if (!ext) throw new Error('keyIn: not a type a forwarder uploads');
     let safe = String(filename || '').replace(/[^A-Za-z0-9._-]+/g, '_');
     const has = safe.toLowerCase();
     const sameType = has.endsWith(`.${ext}`) || (ext === 'jpg' && has.endsWith('.jpeg'));
@@ -889,4 +915,5 @@ module.exports = {
     validDay, normEcn, ecnProblem, proposalOf, liveProposal, isWaiting, dutyRefusal, claimRefusal, heldDiff, orderProblem, datesInOrder,
     finishBaseline, finishRefusal, toReviewCount, cleanNote, noteProblem,
     ORIGINAL_KINDS, UPLOAD_KINDS, KIND_DUTY, kindAllowed, clientKnowsKind, normMrn, mrnProblem, uploadReference, UPLOAD_RULES, uploadType, uploadFileRefusal, uploadReviewState, uploadGate, filingName, filingNameClash, filedKeyFor,
+    DOCUMENT_TYPES, STAFF_DOCUMENT_KINDS, STAFF_DOCUMENT_MAX_BYTES, STAFF_INLINE_MAX_BYTES, staffKeyFor, isStaffKey,
 };

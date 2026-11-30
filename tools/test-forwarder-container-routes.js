@@ -1188,7 +1188,7 @@ test('tab: the bills of lading filed for the container, and who may remove each'
         content_type: 'application/pdf', file_size: 9, forwarder_upload_id: 73, uploaded_by_email: 'mei@fwd.example', accepted_by_email: 'kim@us.com', deleted_at: null, created_at_iso: '2026-11-23T12:00:00Z' }];
     let r = await build(baseRules({ documents })).call(TAB);
     assert.deepEqual(r.body.documents, [{
-        id: 902, kind: 'bill_of_lading', reference: null, forwarderId: 4, forwarderName: 'test2forwarder', filename: 'bl.pdf', url: 'https://po.example/forwarder-documents/x/bl.pdf', contentType: 'application/pdf', fileSize: 9,
+        id: 902, kind: 'bill_of_lading', source: 'portal', reference: null, forwarderId: 4, forwarderName: 'test2forwarder', filename: 'bl.pdf', url: 'https://po.example/forwarder-documents/x/bl.pdf', contentType: 'application/pdf', fileSize: 9,
         uploadedByEmail: 'mei@fwd.example', acceptedByEmail: 'kim@us.com', createdAt: '2026-11-23T12:00:00Z', canRemove: false,
     }]);
     r = await build(baseRules({ documents })).call(TAB, { userType: 'admin' });
@@ -1337,6 +1337,17 @@ test('tab: the old documents field lists bills of lading only; every kind kept i
     const r = await build(baseRules({ documents: [doc(903, 'customs_draft'), doc(902, 'bill_of_lading')] })).call(TAB);
     assert.deepEqual(r.body.documents.map(d => [d.id, d.kind]), [[902, 'bill_of_lading']]);
     assert.deepEqual(r.body.keptDocuments.map(d => [d.id, d.kind]), [[903, 'customs_draft'], [902, 'bill_of_lading']]);
+});
+
+test('tab: which documents our team may add themselves, and which of the kept ones they did (2026-11-30)', async () => {
+    const doc = (id, over) => ({ id, shipment_id: 1214, forwarder_id: 4, forwarder_name: 'test2forwarder', kind: 'bill_of_lading', filename: `${id}.pdf`, public_url: 'https://po.example/x',
+        content_type: 'application/pdf', file_size: 9, accepted_by_email: 'kim@us.com', deleted_at: null, created_at_iso: '2026-11-30T12:00:00Z', ...over });
+    const documents = [doc(903, { forwarder_upload_id: null }), doc(902, { forwarder_upload_id: 70 })];
+    const r = await build(baseRules({ documents })).call(TAB);
+    assert.deepEqual(r.body.addableKinds, ['bill_of_lading', 'customs_draft', 'customs_entry', 'other']);
+    assert.deepEqual(r.body.keptDocuments.map(d => [d.id, d.source]), [[903, 'staff'], [902, 'portal']]);
+    // A role that may not decide may not add: the page must never call a route that answers 403.
+    assert.deepEqual((await build(baseRules({ documents })).call(TAB, { userType: 'accountant' })).body.addableKinds, []);
 });
 
 test('claim: refused when its forwarder holds another duty than the one its fields need; every forwarder the rows name is locked', async () => {

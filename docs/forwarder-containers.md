@@ -292,7 +292,8 @@ On the container's page a forwarder uploads its **invoice**, **proof-of-loading 
 | `GET /api/v1/forwarder-uploads/:id/file` | `{ url, filename, contentType, expiresIn }`: a 300-second link to the file as the forwarder sent it, in the portal's bucket |
 | `POST /api/v1/forwarder-uploads/:id/accept` `{ preset? }` | files it (below). `{ filed: { as, id }, upload, replayed }` |
 | `POST /api/v1/forwarder-uploads/:id/reject` `{ note }` | sends it back (3 to 500 characters). Allowed on a file whose container is no longer its forwarder's (a dismissal) |
-| `DELETE /api/v1/forwarder-documents/:id` | removes a filed bill of lading: an admin, or whoever accepted it (`409 NOT_YOURS_TO_REMOVE` otherwise, never a 403) |
+| `DELETE /api/v1/forwarder-documents/:id` | removes a filed document: an admin, or whoever accepted or added it (`409 NOT_YOURS_TO_REMOVE` otherwise, never a 403) |
+| `POST /api/v1/shipments/:id/forwarder-documents`, `POST /api/v1/forwarder-documents/upload-url` | our team add a forwarder's paper themselves: "Documents our team add", below |
 
 **Accepting**, in the order the telex release's accept taught us:
 
@@ -321,6 +322,30 @@ Audit: the filed row's own `create`, and `forwarder_upload` `accept` / `reject`;
 
 **Not exercised on a real bucket yet** (2026-11-23): upload, finalise, view and accept need the portal's bucket and its deploy. Covered by scripted-S3 unit tests on both sides; the first real run belongs on the test stage after its deploy (the portal's `tools/smoke-forwarder-uploads.js`).
 
+## Documents our team add (2026-11-30)
+
+A forwarder often emails its papers instead of using the portal. On the FORWARDER tab our team add them themselves (admin and standard users), and each is **filed at once**, with nothing to accept. Routes: `src/services/forwarder-upload-routes.js`; rules: `STAFF_DOCUMENT_KINDS` and the lines under it in `src/lib/forwarder-containers.js`.
+
+| `kind` | |
+|---|---|
+| `bill_of_lading` | **on the portal as soon as it is filed**, for every forwarder attached to the container: `portal_forwarder_documents_v` lists every live bill of lading, whoever filed it. ShipLine says so before it is added |
+| `customs_draft` | a draft customs entry. Never on the portal |
+| `customs_entry` | the entry itself. `reference` (its MRN) is **required**, as on the portal (`400 MRN_REQUIRED`), and kept in its one form. No draft is needed first. Never on the portal |
+| `other` | any other paper (an arrival notice, a delivery order). A forwarder cannot send this kind. Never on the portal |
+
+Invoices and loading photos are not here: they have their own uploads (the INVOICES and PHOTOS tabs).
+
+`POST /api/v1/shipments/:id/forwarder-documents` `{ kind, forwarderId, filename, reference?, dataBase64 | s3Key }` answers `201 { document }`.
+
+- **Whose it is.** `forwarderId` is required and must be a live forwarder on the Forwarders list. It does not have to hold a duty on the container: staff know whose paper they hold, and most older containers have no forwarder picked. Adding a document attaches nobody to the container.
+- **The file** is a PDF, PNG or JPEG, told by its first bytes. Up to 4 MB it goes in the request. A bigger one, up to 15 MB, goes to S3 first: `POST /api/v1/forwarder-documents/upload-url` `{ filename, contentType }` gives a ten-minute signed PUT (`uploadUrl`, `uploadHeaders`) and an `s3Key` to add it with. Only a key of that shape is taken, and the file must be the type it was stored as, because that is how it is served. A refused or abandoned signed upload leaves its object in the bucket; nothing sweeps it.
+- **Where it is kept**: `forwarder-documents/`, which the portal's role may read.
+- **The same file twice** (kind, name and size, on that container) is `409 DUPLICATE_DOCUMENT` with `existingId`. This is asked before the file is put, and again under the shipment's row lock, so two presses file one.
+- **The row** has `forwarder_upload_id` NULL, which is what makes its `source` `staff` (else `portal`). `uploaded_by_email` and `accepted_by_email` are both whoever added it, so they (or an admin) can remove it, and a ShipLine build from before this shows it correctly. **There is no migration.**
+- **A customs paper's AI report** is started by the FORWARDER tab, as for any customs document that has never had one (`docs/customs-entry-check.md`). "Check a PDF" in Customs check is something else: it keeps its file for the report alone, and it is not one of the container's documents.
+
+Other refusals: `400 BAD_FIELD` (`field`), `400 FILE_NOT_ITS_TYPE`, `413 FILE_TOO_LARGE`, `404 NO_SUCH_SHIPMENT`, `409 NO_SUCH_FORWARDER`, `409 NOT_UPLOADED`, `403 CANNOT_DECIDE`. The tab read says which kinds this person may add (`addableKinds`, empty for a role that may not decide, absent on an older backend), so ShipLine never calls a route that would answer 403. Audit: `shipment_forwarder_document` `create` with `source: 'staff'`.
+
 ## A container's documents (2026-11-26)
 
 A forwarder working on a container downloads its papers from the container's page on the portal: the **bill of lading**, the suppliers' **packing lists** and **commercial invoices**, and the **clearance instructions** our team sent (`docs/clearance-instructions.md`). The user's decisions, 2026-11-26: every forwarder **attached** to the container (holding freight, delivery or customs) gets all four, the suppliers' names and our prices included; a payment-only forwarder gets none; the clearance sheet is the one staff sent, never one generated on the portal. Portal side: jportal README section 25, "Documents".
@@ -329,7 +354,7 @@ A forwarder working on a container downloads its papers from the container's pag
 
 | `kind` | Rows |
 |---|---|
-| `bill_of_lading` | `shipment_forwarder_documents`, live, `kind = 'bill_of_lading'` (never a customs draft or entry) |
+| `bill_of_lading` | `shipment_forwarder_documents`, live, `kind = 'bill_of_lading'`, accepted from the portal or added by our team (never a customs draft or entry, or an `other`) |
 | `telex_release` | `shipment_telex_releases`, live |
 | `packing_list` | `packing_lists`, live and not superseded, filed on the container's number, or on the draft that was **converted** into it. A draft that was never closed (`draftsBehind` in `src/services/packing-review.js` follows those in code) is not followed |
 | `commercial_invoice` | `shipment_payment_documents`: `balance_invoice`, on a shipment, `forwarder_id IS NULL`, and filed under a supplier **with goods on that shipment** (a live order of the shipment, or of its `shipment_lines`, whose supplier is that name, trimmed, under the tables' own case-insensitive comparison). So a forwarder's invoice, also one uploaded by hand under the forwarder's name, a proof of payment and a QC invoice are never in it |
@@ -348,7 +373,7 @@ Rollback, once no deployed portal reads it: `DROP VIEW portal_forwarder_document
 |---|---|
 | `shipments.loading_date` | the expected loading date. On the shipment only, as `bl_number` is |
 | `freight_container_notices` | one row per email: `shipment_id`, `shipment_reference`, `forwarder_id`, `send_key` (unique), `status`, `sent_to`, `subject`, the Front ids, `sent_by_email`, `sent_at` |
-| `shipment_forwarder_documents` | a forwarder's bill of lading file accepted from the portal. Its own table: not a telex release, not an invoice, not a generated document. Removed rows are kept (`deleted_at`) |
+| `shipment_forwarder_documents` | a forwarder's paper: a bill of lading or customs document accepted from the portal, or one our team added (`forwarder_upload_id` NULL). Its own table: not a telex release, not an invoice, not a generated document. Removed rows are kept (`deleted_at`) |
 | `shipment_payment_documents.forwarder_upload_id`, `.forwarder_id`; `container_photos.forwarder_upload_id` | the portal upload an accepted invoice or photo came from (unique: one upload files once), and whose invoice it is. Both are answered with the document and the photo |
 
 Shipment ids are not durable across a re-seed: `tools/backfill-shipments.js` refuses to seed an emptied `shipments` while these tables still hold rows.

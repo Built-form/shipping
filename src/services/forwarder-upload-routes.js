@@ -7,8 +7,12 @@
 //   GET    /api/v1/forwarder-uploads/:id/file     a five-minute link to the file, in the portal's bucket
 //   POST   /api/v1/forwarder-uploads/:id/accept   { preset? }  file it with the container
 //   POST   /api/v1/forwarder-uploads/:id/reject   { note }     send it back; the forwarder reads the note
-//   DELETE /api/v1/forwarder-documents/:id        remove a filed bill of lading (an admin, or whoever accepted it)
-// Deciding: admin and standard users (403 CANNOT_DECIDE otherwise; the tab's
+//   DELETE /api/v1/forwarder-documents/:id        remove a filed document (an admin, or whoever accepted or added it)
+// And the papers our team add for a forwarder themselves (2026-11-30):
+//   POST   /api/v1/shipments/:id/forwarder-documents
+//          { kind, forwarderId, filename, reference?, dataBase64 | s3Key }
+//   POST   /api/v1/forwarder-documents/upload-url  { filename, contentType }: for a file over 4 MB
+// Deciding and adding: admin and standard users (403 CANNOT_DECIDE otherwise; the tab's
 // read says `canDecide` first, and ShipLine never calls a route that would
 // answer 403).
 //
@@ -61,6 +65,7 @@ const ER_DUP_ENTRY = 1062;
 const ER_LOCK_DEADLOCK = 1213;
 const ISO = "'%Y-%m-%dT%H:%i:%sZ'";
 const VIEW_SECONDS = 300;
+const STAGE_SECONDS = 600;
 const DEFAULT_PHOTO_PRESET = 'Proof of loading';
 const LIST_LIMIT = 200;
 
@@ -81,6 +86,8 @@ const UPLOAD_REFUSAL_TEXT = Object.freeze({
     NO_FILING_NAME: 'This forwarder has no name to file an invoice under. Send it back, or fix the forwarder on the Forwarders list.',
     FILING_NAME_CLASH: 'The name this invoice would be filed under is that of a supplier with goods on this container, so it would be taken for theirs. Send it back, or upload it by hand in the INVOICES tab.',
     DUPLICATE_DOCUMENT: 'A file of this name and size is already on this shipment.',
+    NO_SUCH_FORWARDER: 'That forwarder is not on the Forwarders list any more. Pick another.',
+    NOT_UPLOADED: 'The file did not arrive. Add it again.',
     RETRY: 'The container was busy. Try again.',
 });
 const NOT_MIGRATED = { error: 'The forwarder container page is not set up on this server yet: its tables have not been migrated.', code: 'NOT_MIGRATED' };
@@ -200,6 +207,8 @@ const DOCUMENT_COLUMNS = `d.id, d.shipment_id, d.forwarder_id, d.forwarder_name,
 const documentJson = (d, actor) => ({
     id: Number(d.id),
     kind: d.kind,
+    // Accepted from the portal, or added by our team (accepted_by_email is then who added it).
+    source: d.forwarder_upload_id == null ? 'staff' : 'portal',
     // A customs entry's MRN; null for every other kind.
     reference: d.reference || null,
     forwarderId: d.forwarder_id == null ? null : Number(d.forwarder_id),
@@ -613,9 +622,131 @@ function registerForwarderUploadRoutes(app, deps) {
         res.json({ ok: true, upload });
     }));
 
+    const filenameOf = (b) => {
+        const filename = typeof b.filename === 'string' ? b.filename.trim().slice(0, 200) : '';
+        if (!filename) throw new Refusal(400, 'BAD_FIELD', { field: 'filename' }, 'filename is required.');
+        return filename;
+    };
+
+    // ── POST /api/v1/forwarder-documents/upload-url ─────────────────────────
+    // For a file too big for a request: PUT it to `uploadUrl` with `uploadHeaders`,
+    // then add it below with the `s3Key`.
+    app.post('/api/v1/forwarder-documents/upload-url', route('POST /forwarder-documents/upload-url', async (req, res) => {
+        mustDecide(req);
+        if (!poBucket) throw new Refusal(500, 'NOT_CONFIGURED', null, 'PO_DOCS_BUCKET env var not configured.');
+        const { contentType } = req.body || {};
+        const filename = filenameOf(req.body || {});
+        if (!FC.DOCUMENT_TYPES.includes(contentType)) throw new Refusal(400, 'BAD_FIELD', { field: 'contentType' }, 'The file must be a PDF, PNG or JPEG.');
+        const s3Key = FC.staffKeyFor({ random: uuidv4(), filename, contentType });
+        const uploadUrl = await getSignedUrl(s3, new PutObjectCommand({ Bucket: poBucket, Key: s3Key, ContentType: contentType }), { expiresIn: STAGE_SECONDS });
+        res.status(201).json({ uploadUrl, s3Key, uploadHeaders: { 'Content-Type': contentType }, expiresInSeconds: STAGE_SECONDS, maxBytes: FC.STAFF_DOCUMENT_MAX_BYTES });
+    }));
+
+    // ── POST /api/v1/shipments/:id/forwarder-documents ──────────────────────
+    // A forwarder's paper our team add themselves, filed at once. Any forwarder on
+    // the list may be named, whatever it does on the container: staff hold the paper
+    // and know whose it is, and most older containers have no forwarder picked.
+    // A bill of lading is on the portal from here on, for every forwarder attached to
+    // the container (portal_forwarder_documents_v), as an accepted one is.
+    const tooLarge = max => new Refusal(413, 'FILE_TOO_LARGE', null, `The file must be ${max / (1024 * 1024)} MB or smaller.`);
+    const notItsType = () => new Refusal(400, 'FILE_NOT_ITS_TYPE', null, 'The file is not a PDF, PNG or JPEG, or not the type its name says.');
+
+    /** The file: in the request, or already put at an address of ours. → { bytes, contentType, s3Key (null: still to put) } */
+    async function addedFile(b) {
+        if (typeof b.dataBase64 === 'string' && b.dataBase64) {
+            const bytes = Buffer.from(b.dataBase64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+            if (bytes.length > FC.STAFF_INLINE_MAX_BYTES) throw tooLarge(FC.STAFF_INLINE_MAX_BYTES);
+            const contentType = FC.uploadType(bytes);
+            if (!contentType) throw notItsType();
+            return { bytes, contentType, s3Key: null };
+        }
+        if (!FC.isStaffKey(b.s3Key)) throw new Refusal(400, 'BAD_FIELD', { field: 'dataBase64' }, 'dataBase64, or an s3Key from /forwarder-documents/upload-url, is required.');
+        let obj;
+        try {
+            obj = await s3.send(new GetObjectCommand({ Bucket: poBucket, Key: b.s3Key }));
+        } catch (e) {
+            // Without ListBucket, S3 answers AccessDenied for an object that is not there.
+            if (!e || (e.name !== 'NoSuchKey' && !isAccessDenied(e))) throw e;
+            throw refuse('NOT_UPLOADED', ['retry']);
+        }
+        if (Number(obj.ContentLength) > FC.STAFF_DOCUMENT_MAX_BYTES) {
+            if (obj.Body && typeof obj.Body.destroy === 'function') obj.Body.destroy();
+            throw tooLarge(FC.STAFF_DOCUMENT_MAX_BYTES);
+        }
+        const bytes = Buffer.from(await obj.Body.transformToByteArray());
+        const contentType = FC.uploadType(bytes);
+        // It is served as the type it was put as, so that has to be what it is.
+        if (!contentType || contentType !== obj.ContentType) throw notItsType();
+        return { bytes, contentType, s3Key: b.s3Key };
+    }
+
+    app.post('/api/v1/shipments/:id(\\d+)/forwarder-documents', route('POST /shipments/:id/forwarder-documents', async (req, res) => {
+        mustDecide(req);
+        if (!poBucket) throw new Refusal(500, 'NOT_CONFIGURED', null, 'PO_DOCS_BUCKET env var not configured.');
+        const shipmentId = idOf(req);
+        const actor = actorOf(req);
+        const b = req.body || {};
+        const { kind } = b;
+        if (!FC.STAFF_DOCUMENT_KINDS.includes(kind)) throw new Refusal(400, 'BAD_FIELD', { field: 'kind' }, `kind must be one of: ${FC.STAFF_DOCUMENT_KINDS.join(', ')}.`);
+        const filename = filenameOf(b);
+        const forwarderId = Number(b.forwarderId);
+        if (!Number.isSafeInteger(forwarderId) || forwarderId <= 0) throw new Refusal(400, 'BAD_FIELD', { field: 'forwarderId' }, 'Say whose document it is: forwarderId.');
+        // A customs entry is kept under its MRN, as one from the portal is.
+        const ref = FC.uploadReference({ kind, note: b.reference });
+        if (ref && ref.problem) throw new Refusal(400, 'MRN_REQUIRED', { field: 'reference' }, 'A customs entry is kept with its MRN: 18 letters and digits.');
+        const reference = ref ? ref.reference : null;
+        const file = await addedFile(b);
+        const fileSize = file.bytes.length;
+
+        // Asked before the file is put, and again under the container's lock.
+        const gate = async (conn, lock) => {
+            const [shipments] = await conn.query(`SELECT id, reference FROM shipments WHERE id = ? AND deleted_at IS NULL AND merged_into_id IS NULL${lock ? ' FOR UPDATE' : ''}`, [shipmentId]);
+            if (!shipments[0]) throw new Refusal(404, 'NO_SUCH_SHIPMENT', null, `Shipment ${shipmentId} not found.`);
+            const [forwarders] = await conn.query('SELECT id, name FROM forwarders WHERE id = ? AND deleted_at IS NULL', [forwarderId]);
+            if (!forwarders[0]) throw refuse('NO_SUCH_FORWARDER');
+            const [dupes] = await conn.query(
+                'SELECT id FROM shipment_forwarder_documents WHERE shipment_id = ? AND deleted_at IS NULL AND kind = ? AND filename = ? AND file_size = ? LIMIT 1',
+                [shipmentId, kind, filename, fileSize]
+            );
+            if (dupes[0]) throw refuse('DUPLICATE_DOCUMENT', [], { existingId: Number(dupes[0].id) });
+            return { shipment: shipments[0], forwarder: forwarders[0] };
+        };
+        await withConnection(conn => gate(conn, false));
+
+        const s3Key = file.s3Key || FC.staffKeyFor({ random: uuidv4(), filename, contentType: file.contentType });
+        if (!file.s3Key) {
+            await s3.send(new PutObjectCommand({
+                Bucket: poBucket, Key: s3Key, Body: file.bytes, ContentType: file.contentType,
+                ContentDisposition: `inline; filename="${s3Key.slice(s3Key.lastIndexOf('/') + 1)}"`,
+            }));
+        }
+
+        const document = await withConnection(conn => inDecision(conn, async () => {
+            const { shipment, forwarder } = await gate(conn, true);
+            const [ins] = await conn.query(
+                `INSERT INTO shipment_forwarder_documents
+                    (shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, reference, filename, s3_key, public_url, content_type, file_size,
+                     forwarder_upload_id, uploaded_by_email, accepted_by_email)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+                [shipment.id, shipment.reference || String(shipment.id), forwarder.id, forwarder.name || null, kind, reference, filename, s3Key, publicS3Url(s3Key),
+                    file.contentType, fileSize, actor.email, actor.email]
+            );
+            await recordAudit(conn, {
+                entityType: 'shipment_forwarder_document', entityId: Number(ins.insertId), action: 'create', before: null,
+                after: { shipmentId: shipment.id, forwarderId: forwarder.id, kind, filename, fileSize, source: 'staff', ...(reference ? { reference } : {}) },
+                userEmail: actor.email,
+            });
+            const [rows] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ?`, [ins.insertId]);
+            return documentJson(rows[0], actor);
+        }));
+        // A customs paper's check is asked for by the FORWARDER tab, which starts one for
+        // every document that has never had one (customs-entry-routes.js, `missing`).
+        res.status(201).json({ document });
+    }));
+
     // ── DELETE /api/v1/forwarder-documents/:id ──────────────────────────────
-    // A filed bill of lading, removed (kept in the table, out of every list) by an
-    // admin or by whoever accepted it. 409, never 403, for anyone else who may decide.
+    // A filed document, removed (kept in the table, out of every list) by an admin or by
+    // whoever accepted or added it. 409, never 403, for anyone else who may decide.
     app.delete('/api/v1/forwarder-documents/:id(\\d+)', route('DELETE /forwarder-documents/:id', async (req, res) => {
         mustDecide(req);
         const id = idOf(req);
@@ -625,7 +756,7 @@ function registerForwarderUploadRoutes(app, deps) {
             const doc = rows[0];
             if (!doc || doc.deleted_at) throw new Refusal(404, 'NOT_FOUND', null, 'Document not found.');
             if (!(actor.userType === 'admin' || (actor.email && actor.email === doc.accepted_by_email))) {
-                throw new Refusal(409, 'NOT_YOURS_TO_REMOVE', { allowedNext: [] }, 'Only an admin, or whoever accepted this document, can remove it.');
+                throw new Refusal(409, 'NOT_YOURS_TO_REMOVE', { allowedNext: [] }, 'Only an admin, or whoever accepted or added this document, can remove it.');
             }
             await conn.query('UPDATE shipment_forwarder_documents SET deleted_at = UTC_TIMESTAMP(), deleted_by_email = ? WHERE id = ? AND deleted_at IS NULL', [actor.email || null, id]);
             await recordAudit(conn, {

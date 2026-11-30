@@ -794,6 +794,8 @@ function registerForwarderContainerRoutes(app, deps) {
                 strays: { details: details.strays, uploads: uploads.strays },
                 // Every document kept for the container, whatever its kind.
                 keptDocuments: documents,
+                // What this person may add for a forwarder themselves (2026-11-30); none for a role that may not decide.
+                addableKinds: FC.mayDecide(req.userType) ? FC.STAFF_DOCUMENT_KINDS : [],
                 toReview: sections.reduce((n, s) => n + s.toReview, 0),
                 canDecide: FC.mayDecide(req.userType),
             };
