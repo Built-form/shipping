@@ -151,7 +151,7 @@ test('portalSyncSteps: every step touches unconfirmed portal receipts only', () 
     assert.deepEqual(steps.map(s => s[0]), [
         'po_viewed', 'signed_pi_viewed', 'request_viewed', 'request_pl_uploaded', 'request_ci_uploaded', 'artwork_ticked', 'file_opened', 'qc_availability_answered', 'qc_schedule_opened', 'quote_answered',
         'payment_viewed', 'forwarder_payment_seen',
-        'freight_quote_answered', 'freight_booking_answered', 'freight_movements_priced', 'forwarder_container_answered', 'ready_dates_added',
+        'freight_quote_answered', 'freight_booking_answered', 'freight_movements_priced', 'forwarder_container_answered', 'ready_dates_added', 'forwarder_invoices_sent',
     ]);
     for (const [name, sql] of steps) {
         assert.match(sql, /^\s*UPDATE email_receipts r/, name);

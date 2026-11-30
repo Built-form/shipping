@@ -867,6 +867,27 @@ functions:
           rate: cron(0 1 ? * MON-FRI *)
           enabled: ${self:custom.schedulesEnabled.${sls:stage}, false}
 
+  # ── Forwarder invoice reminders ──
+  # Two weeks before a container's ETA, emails each forwarder attached to it
+  # that has not sent its invoice on the supplier portal a link to the
+  # container's page: once per container and forwarder, one email per forwarder
+  # per run (docs/forwarder-invoice-reminders.md). Monday to Friday at 01:30
+  # UTC (09:30 in China), never at a weekend; the code refuses a weekend too,
+  # and a container that became due on a Saturday is asked about on the Monday.
+  # Containers are claimed before the email goes, so a manual invoke cannot
+  # double up. Needs SUPPLIER_PORTAL_URL for the link.
+  # ON HOLD until further notice (2026-11-30): every email goes to the hold
+  # inbox, not to the forwarder (HOLD_INBOX in
+  # src/lib/forwarder-invoice-reminders.js; set it to null to lift the hold).
+  sendForwarderInvoiceReminders:
+    handler: src/handlers/send-forwarder-invoice-reminders.handler
+    timeout: 300
+    reservedConcurrency: 1
+    events:
+      - schedule:
+          rate: cron(30 1 ? * MON-FRI *)
+          enabled: ${self:custom.schedulesEnabled.${sls:stage}, false}
+
   # ── Nightly live→test S3 mirror ─────────────────────────────────────────────
   # Copies new/changed objects from the live PO-docs bucket into the test bucket
   # and deletes strays, so the S3 keys carried by the nightly DB replica resolve

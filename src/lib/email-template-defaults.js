@@ -740,8 +740,38 @@ const READY_DATE_REMINDER_TEMPLATE = {
 };
 DEFAULT_EMAIL_TEMPLATES.push(READY_DATE_REMINDER_TEMPLATE);
 
+// "Your invoice is needed" (src/services/forwarder-invoice-reminders.js,
+// docs/forwarder-invoice-reminders.md; seeded by
+// 2026-11-30_21_seed_forwarder_invoice_reminder_template.js). Sent by the
+// system, not from a send dialog: two weeks before a container's ETA, once, to
+// each forwarder attached to it that has not sent its invoice on the portal;
+// one email per forwarder covers every container that became due. Category
+// 'Supplier portal' (the automatic emails), not 'Freight', so ShipLine's
+// Freight email dialog does not offer it. The sender appends a fixed block
+// under this body: each container with its ETA and a link to its page, then
+// the button to the portal. {forwarder} {containers} (comma separated) and
+// {count} (the number of containers) are HTML-escaped by the sender.
+const FORWARDER_INVOICE_REMINDER_TEMPLATE_KEY = 'forwarder_invoice_reminder';
+const FORWARDER_INVOICE_REMINDER_TEMPLATE = {
+    key: FORWARDER_INVOICE_REMINDER_TEMPLATE_KEY,
+    name: 'Forwarder invoice reminder',
+    category: 'Supplier portal',
+    description: 'Sent automatically to a forwarder two weeks before a container’s ETA, once, when it has not uploaded its invoice for that container on the supplier portal. One email per forwarder covers every container that became due. The containers, each with its ETA and a link to its page, and a button to the supplier portal are appended automatically. Tokens: {forwarder} {containers} {count}.',
+    subject: 'Invoice needed – container {containers} / 请上传发票',
+    bodyHtml: [
+        FREIGHT_GREETING,
+        '<p>Greetings,</p>',
+        '<p>The containers listed below are due to arrive within the next two weeks, and we have not yet received your <strong>invoice</strong> for them. Please upload it on our supplier portal, so that we can arrange payment in good time.</p>',
+        '<p>您好，</p>',
+        '<p>以下集装箱预计将在两周内到港，我们尚未收到贵司的<strong>发票</strong>。请在我们的供应商门户上传，以便我们及时安排付款。</p>',
+        FREIGHT_SIGNOFF,
+    ].join(''),
+};
+DEFAULT_EMAIL_TEMPLATES.push(FORWARDER_INVOICE_REMINDER_TEMPLATE);
+
 module.exports = {
     READY_DATE_REMINDER_TEMPLATE_KEY, READY_DATE_REMINDER_TEMPLATE,
+    FORWARDER_INVOICE_REMINDER_TEMPLATE_KEY, FORWARDER_INVOICE_REMINDER_TEMPLATE,
     PAYMENT_PROOF_TEMPLATES,
     FORWARDER_PAYMENT_TEMPLATE_KEY, FORWARDER_PAYMENT_TEMPLATE,
     FREIGHT_TEMPLATES, FREIGHT_QUOTE_REQUEST_TEMPLATE_KEY, FREIGHT_BOOKING_REQUEST_TEMPLATE_KEY,
