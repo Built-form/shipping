@@ -20,6 +20,8 @@
 // in the report is computed here, so the model never adds anything up.
 
 // What counts as the same figure. Cartons and duty rates are exact.
+const { evidenceChecks, supplierKey } = require('./customs-entry-evidence');
+
 const TOLERANCE = Object.freeze({
     kg: Object.freeze({ abs: 0.5, rel: 0.005 }),
     value: Object.freeze({ abs: 1, rel: 0.001 }),
@@ -29,10 +31,11 @@ const TOLERANCE = Object.freeze({
 // than `incomplete`. Net weight and origin are often not on file: said, not held against it.
 const ESSENTIAL = Object.freeze(['commodityCode', 'dutyRate', 'cartons', 'grossKg', 'value']);
 
-const VERDICTS = Object.freeze(['match', 'same_result', 'incomplete', 'differences']);
+const VERDICTS = Object.freeze(['match', 'same_result', 'records_differ', 'incomplete', 'differences']);
 const HEADLINE = Object.freeze({
     match: 'Matches what we have on file.',
     same_result: 'Grouped or described differently, same end result.',
+    records_differ: 'Agrees with the shipping documents; our own records differ.',
     incomplete: 'No differences found, but not everything could be compared.',
     differences: 'Differs from what we have on file.',
     no_basis: 'Nothing on file to compare it with.',
@@ -174,7 +177,7 @@ function normaliseOurs(rows) {
             netKg: num(r.netKg),
             valueUsd: num(r.valueUsd),
             dutyPercent: num(r.dutyPercent),
-            invoiceNumbers: uniq(text(r.invoiceNumber).split(' / ').map(s => s.trim()).filter(Boolean)),
+            invoiceNumbers: uniq(Array.isArray(r.invoiceNumbers) ? strings(r.invoiceNumbers) : text(r.invoiceNumber).split(' / ').map(s => s.trim()).filter(Boolean)),
             notes: strings(r.notes),
         };
     });
@@ -336,9 +339,11 @@ function headerChecks(entry, rows, { container, containerCostUsd }) {
 
     const ourInvoices = uniq(rows.flatMap(r => r.invoiceNumbers));
     const theirInvoices = uniq([...entry.invoiceNumbers, ...entry.items.flatMap(i => i.invoiceNumbers)]);
+    // Every invoice we hold is cited: that is the check. The entry citing more than we hold a
+    // number for (a supplier whose invoice we never read) is not a difference.
     const cited = n => theirInvoices.some(t => alnum(t) === alnum(n));
     add('invoice', 'Commercial invoice', false, theirInvoices.join(', ') || null, ourInvoices.join(', ') || null,
-        !ourInvoices.length || !theirInvoices.length ? null : ourInvoices.every(cited) && theirInvoices.every(t => ourInvoices.some(n => alnum(n) === alnum(t))));
+        !ourInvoices.length || !theirInvoices.length ? null : ourInvoices.every(cited));
 
     const ourCartons = sumOf(rows.map(r => r.cartons), 0);
     add('packages', 'Total packages', true, entry.totalPackages, ourCartons,
@@ -392,39 +397,129 @@ const show = (v, field = null) => {
 };
 
 /**
- * The comparison. `entry` from normaliseEntry, `rows` from normaliseOurs.
- * → { verdict, reasons, notCompared, header, byCode, groups, selfCheck }
- * `verdict` is the figures' own: match | same_result | incomplete | differences.
+ * The comparison. `entry` from normaliseEntry, `rows` from normaliseOurs,
+ * `evidence` the container's other papers (src/lib/customs-entry-evidence.js),
+ * `codesFrom` where our commodity codes are from, in words.
+ * → { verdict, reasons, ourRecords, notCompared, header, byCode, leftOut, groups, selfCheck, documentChecks }
+ *
+ * `reasons`: where the entry is not what a paper or JFPRO says. `ourRecords`:
+ * where it agrees with the paper that has authority (the invoice for value, the
+ * bill of lading for cartons and weight) and it is our own record that differs.
+ * `verdict` is the figures' own, the most serious that applies:
+ * differences (a reason) › incomplete › records_differ › same_result › match.
  */
-function compare({ entry, rows, container = null, containerCostUsd = null }) {
+function compare({ entry, rows, container = null, containerCostUsd = null, evidence = null, codesFrom = 'JFPRO' }) {
     const items = entry.items;
-    const byCode = byCodeOf(items, rows, entry);
     const groups = groupsOf(items, rows, entry);
+    // Goods the product codes already pair, declared under ANOTHER commodity code than ours (or
+    // with no code on one side), are one finding: "the code differs". Left in the by-code sums
+    // they would show twice more, as cartons missing under our code and extra under theirs, when
+    // every carton is in fact accounted for. So they are taken out of those sums and said apart.
+    const outGroups = groups.filter(g => g.how === 'codes' && (g.diffs.some(d => d.field === 'commodityCode') || g.notCompared.includes('commodityCode')));
+    const leftOut = outGroups.map(g => ({
+        items: g.items, rows: g.rows,
+        why: g.diffs.some(d => d.field === 'commodityCode') ? 'code_differs' : 'no_code',
+        entryCodes: g.entry.commodityCodes, ourCodes: g.ours.commodityCodes,
+        entryDuty: g.entry.dutyRates, ourDuty: g.ours.dutyRates,
+        figuresAgree: !g.diffs.some(d => FIGURES.includes(d.field)),
+        diffs: g.diffs.filter(d => FIGURES.includes(d.field)),
+    }));
+    const outItems = new Set(leftOut.flatMap(g => g.items));
+    const outRows = new Set(leftOut.flatMap(g => g.rows));
+    const byCode = byCodeOf(items.filter(i => !outItems.has(i.itemNo)), rows.filter(r => !outRows.has(r.index + 1)), entry);
     const header = headerChecks(entry, rows, { container, containerCostUsd });
     const selfCheck = selfChecks(entry);
 
-    const reasons = [];
+    // The other papers, and who vouches for what.
+    const ev = evidenceChecks({ entry, rows, groups, evidence });
+    const suppliersOf = g => uniq([...g.rows.map(n => rows[n - 1].supplier), ...g.items.map(n => (ev.itemSupplier.get(n) || {}).supplier)].filter(Boolean));
+    const vouched = (g, set) => { const s = suppliersOf(g); return s.length > 0 && s.every(x => set.has(supplierKey(x))); };
+    const names = g => (g.items.length ? `Item ${g.items.join(', ')}` : `Row ${g.rows.join(', ')} of ours`);
+    // A figure that differs within a group counts only where the END RESULT differs too: its
+    // commodity code's sums disagree, or the group was taken out of those sums above.
+    const counts = (g, field) => outGroups.includes(g) || byCode.some(c => c.diffs.some(d => d.field === field) && c.items.some(n => g.items.includes(n)));
+
+    const reasons = [...ev.reasons];
+    const ourRecords = [];
+    const codeNotOnFile = [];
+    for (const g of leftOut) {
+        if (g.why === 'code_differs') {
+            const duty = g.entryDuty.length && g.ourDuty.length && !sameNumberSets(g.entryDuty, g.ourDuty) ? ` Duty is ${show(g.entryDuty)}% on the entry, ${show(g.ourDuty)}% on file.` : '';
+            reasons.push(`Item ${g.items.join(', ')} is declared under commodity code ${show(g.entryCodes)}; ${codesFrom} has ${show(g.ourCodes)} for the same goods.${duty}`);
+        } else {
+            codeNotOnFile.push(`commodity code for item ${g.items.join(', ')} (${g.ourCodes.length ? 'the entry prints none' : `${codesFrom} has none for it`})`);
+        }
+    }
     for (const c of byCode) {
-        if (c.onlyOn === 'entry') reasons.push(`Commodity code ${c.code} is declared on the entry (item ${c.items.join(', ')}) and is not in what we hold.`);
-        if (c.onlyOn === 'ours') reasons.push(`Commodity code ${c.code} is in what we hold (row ${c.rows.join(', ')}) and is not on the entry.`);
-        for (const d of c.diffs) reasons.push(`Commodity code ${c.code}: ${FIELD_WORDS[d.field]} is ${show(d.entry, d.field)} on the entry, ${show(d.ours, d.field)} on file.`);
+        for (const d of c.diffs) if (!FIGURES.includes(d.field)) reasons.push(`Commodity code ${c.code}: ${FIELD_WORDS[d.field]} is ${show(d.entry, d.field)} on the entry, ${show(d.ours, d.field)} on file.`);
     }
     for (const g of groups) {
-        if (g.how !== 'none') continue;
-        if (g.items.length) reasons.push(`Item ${g.items.join(', ')} on the entry matches nothing we hold.`);
-        else reasons.push(`Row ${g.rows.join(', ')} of ours is not on the entry.`);
+        if (g.how === 'none') {
+            if (g.items.length) {
+                // Something the supplier invoiced as a charge (spare packaging, a plate) and the broker declared as an item.
+                const charge = ev.chargeFor(suppliersOf(g), g.entry.value);
+                if (charge) {
+                    g.explained = `On invoice ${charge.invoice} as a charge: ${charge.text}. Not a line of our container.`;
+                    ourRecords.push(`Item ${g.items.join(', ')} is on the entry and not in our container’s lines: it is the charge “${charge.text}” on invoice ${charge.invoice}.`);
+                } else reasons.push(`Item ${g.items.join(', ')} on the entry matches nothing we hold.`);
+            } else if (vouched(g, ev.vouch.quantity) && vouched(g, ev.vouch.value)) {
+                g.explained = 'Not on the entry, and the supplier’s bill of lading and invoice agree with the entry without it: our container record has goods that did not ship.';
+                ourRecords.push(`Row ${g.rows.join(', ')} of ours is not on the entry, and the supplier’s bill of lading and invoice agree with the entry without it.`);
+            } else reasons.push(`Row ${g.rows.join(', ')} of ours is not on the entry.`);
+            continue;
+        }
+        for (const d of g.diffs) {
+            if (!FIGURES.includes(d.field) || !counts(g, d.field)) continue;
+            const what = `${names(g)}: ${FIELD_WORDS[d.field]} is ${show(d.entry, d.field)} on the entry, ${show(d.ours, d.field)} on file`;
+            const charge = d.field === 'value' ? ev.chargeFor(suppliersOf(g), d.delta) : null;
+            if (charge) {
+                d.explained = `The difference is on invoice ${charge.invoice}: ${charge.text}.`;
+                ourRecords.push(`${what}: the difference is the charge “${charge.text}” on invoice ${charge.invoice}.`);
+            } else if (vouched(g, d.field === 'value' ? ev.vouch.value : ev.vouch.quantity)) {
+                d.explained = d.field === 'value' ? 'The entry agrees with the supplier’s invoice: it is our order value that differs.' : 'The entry agrees with the bill of lading: it is our record that differs.';
+                ourRecords.push(`${what}; the entry agrees with the ${d.field === 'value' ? 'supplier’s invoice' : 'bill of lading'}.`);
+            } else reasons.push(`${what}.`);
+        }
     }
-    for (const h of header) if (h.counts && h.ok === false) reasons.push(`${h.label}: ${show(h.entry, h.key)} on the entry, ${show(h.ours, h.key)} on file.`);
+    for (const h of header) if (h.key === 'container' && h.ok === false) reasons.push(`${h.label}: ${show(h.entry)} on the entry, ${show(h.ours)} on file.`);
+
+    // Commodity codes and duty, as a check of its own beside the papers'.
+    const CODE_FIELDS = ['commodityCode', 'dutyRate', 'origin'];
+    const paired = groups.filter(g => g.how !== 'none');
+    const codeLines = paired
+        .filter(g => g.diffs.some(d => CODE_FIELDS.includes(d.field)) || g.notCompared.some(f => f === 'commodityCode' || f === 'dutyRate'))
+        .map((g) => {
+            const state = field => (g.diffs.some(d => d.field === field) ? false : g.notCompared.includes(field) ? null : true);
+            return {
+                key: `codes:${g.items.join('-')}`, label: `Item ${g.items.join(' + ')}`, sub: g.rows.map(n => rows[n - 1].description).join(' + '), document: null, items: g.items,
+                ok: g.diffs.some(d => CODE_FIELDS.includes(d.field)) ? false : null,
+                figures: [
+                    { name: 'Commodity code', entry: g.entry.commodityCodes.join(', ') || null, theirs: g.ours.commodityCodes.join(', ') || null, unit: null, ok: state('commodityCode'), delta: null },
+                    { name: 'Duty %', entry: g.entry.dutyRates.join(', ') || null, theirs: g.ours.dutyRates.join(', ') || null, unit: '%', ok: state('dutyRate'), delta: null },
+                ],
+                notes: g.ours.commodityCodes.length ? [] : [`${codesFrom} has no commodity code for ${g.rows.map(n => rows[n - 1].jfCodes.join(' ')).join(' ')}.`],
+            };
+        });
+    const codes = {
+        key: 'codes', title: 'Commodity codes', what: 'codes and duty rates',
+        status: !paired.length ? 'none' : codeLines.some(l => l.ok === false) ? 'differs' : codeLines.length ? 'partial' : 'ok',
+        note: paired.length ? `${paired.length - codeLines.length} of ${paired.length} items agree with ${codesFrom}.` : `Nothing on the entry could be paired with what ${codesFrom} holds.`,
+        lines: codeLines,
+    };
 
     const notCompared = uniq([
+        ...codeNotOnFile,
         ...byCode.flatMap(c => c.notCompared.map(f => `${FIELD_WORDS[f]} for commodity code ${c.code}`)),
-        ...header.filter(h => h.ok === null).map(h => h.label.toLowerCase()),
+        ...header.filter(h => h.ok === null && h.key !== 'freight').map(h => h.label.toLowerCase()),
     ]);
-    const essentialMissing = byCode.some(c => c.notCompared.some(f => ESSENTIAL.includes(f)));
+    const essentialMissing = codeNotOnFile.length > 0 || byCode.some(c => c.notCompared.some(f => ESSENTIAL.includes(f)));
     const regrouped = groups.some(g => g.how !== 'codes' || g.items.length !== 1 || g.rows.length !== 1
         || g.diffs.length > 0 || g.codesOnlyOnEntry.length > 0 || g.codesOnlyOurs.length > 0);
-    const verdict = reasons.length ? 'differences' : essentialMissing ? 'incomplete' : regrouped ? 'same_result' : 'match';
-    return { verdict, reasons: uniq(reasons), notCompared, header, byCode, groups, selfCheck };
+    const verdict = reasons.length ? 'differences' : essentialMissing ? 'incomplete' : ourRecords.length ? 'records_differ' : regrouped ? 'same_result' : 'match';
+    return {
+        verdict, reasons: uniq(reasons), ourRecords: uniq(ourRecords), notCompared, header, byCode, leftOut, groups, selfCheck,
+        documentChecks: [codes, ev.sections.bol, ev.sections.invoices, ev.sections.freight],
+    };
 }
 
 /** A cell of the model's: its text, or null when it wrote a blank as a word. */
@@ -478,6 +573,9 @@ function buildReport({ entry, basis, container, comparison, judgement, models = 
         notCompared: comparison.notCompared,
         checks: comparison.header,
         byCode: comparison.byCode,
+        byCodeLeftOut: comparison.leftOut,
+        ourRecords: comparison.ourRecords,
+        documentChecks: comparison.documentChecks,
         groups: comparison.groups.map(g => ({
             ...g,
             ai: g.items.map(n => noted.get(n)).filter(Boolean).map(n => ({ itemNo: Number(n.itemNo), status: text(n.status) || null, note: text(n.note) || null })),
@@ -515,12 +613,31 @@ function reportText(report) {
             if (f.effect) L.push(`      effect: ${f.effect}`);
         }
     }
+    const paper = (x, v) => (v === null ? 'not on file' : typeof v === 'number' ? show(v, x.unit && x.unit.length === 3 && x.unit !== 'kg' ? 'value' : null) : String(v));
+    for (const sec of report.documentChecks || []) {
+        L.push('');
+        L.push(`${sec.title.toUpperCase()} (${sec.what}): ${sec.status.toUpperCase()}${sec.note ? ` — ${sec.note}` : ''}`);
+        for (const l of sec.lines) {
+            L.push(`  ${mark(l.ok)} ${l.label}${l.sub ? ` (${l.sub})` : ''}: ${l.figures.map(x => `${x.name.toLowerCase()} ${paper(x, x.entry)} on the entry, ${paper(x, x.theirs)} on the document`).join('; ')}`);
+            for (const n of l.notes) L.push(`       ${n}`);
+        }
+    }
+    if ((report.ourRecords || []).length) {
+        L.push('');
+        L.push('THE ENTRY AGREES WITH THE DOCUMENTS; OUR OWN RECORD DIFFERS');
+        for (const x of report.ourRecords) L.push(`  - ${x}`);
+    }
     if (report.byCode) {
         L.push('');
         L.push('END RESULT BY COMMODITY CODE (entry / ours)');
         for (const c of report.byCode) {
             const state = c.onlyOn ? `ONLY ON ${c.onlyOn === 'entry' ? 'THE ENTRY' : 'OUR SIDE'}` : c.diffs.length ? 'DIFF' : c.notCompared.length ? 'ok, part not compared' : 'ok';
             L.push(`  ${pad(c.code, 10)} ${pad(state, 22)} cartons ${fig(c.entry.cartons, 0)} / ${fig(c.ours.cartons, 0)}   gross ${fig(c.entry.grossKg, 3)} / ${fig(c.ours.grossKg, 3)}   net ${fig(c.entry.netKg, 3)} / ${fig(c.ours.netKg, 3)}   value ${money(c.entry.value)} / ${money(c.ours.value)}   duty % ${show(c.entry.dutyRates)} / ${show(c.ours.dutyRates)}`);
+        }
+        for (const g of report.byCodeLeftOut || []) {
+            L.push(g.why === 'code_differs'
+                ? `  item ${g.items.join('+')}: declared under ${show(g.entryCodes)}, ours ${show(g.ourCodes)}${g.figuresAgree ? ' (cartons, weights and value agree)' : ''}. Not in the sums above.`
+                : `  item ${g.items.join('+')}: no commodity code ${g.ourCodes.length ? 'on the entry' : 'on file'} to compare${g.figuresAgree ? ' (cartons, weights and value agree)' : ''}. Not in the sums above.`);
         }
         L.push('');
         L.push('ITEM BY ITEM');

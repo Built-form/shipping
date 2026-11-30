@@ -16,12 +16,30 @@ The report's verdict is the **more serious** of the model's and the sums'. The m
 |---|---|
 | `match` | every item is one of our rows and every figure agrees |
 | `same_result` | grouped, ordered or described differently, same commodity codes, cartons, weights, value and duty |
+| `records_differ` | the entry agrees with the documents; only our own container record differs |
 | `incomplete` | nothing disagrees, but a commodity code, duty rate, carton count, gross weight or value could not be compared |
 | `differences` | a code, duty rate, origin or figure that is not ours; goods of ours not declared; declared goods that are not ours; the wrong container |
 | `no_basis` | nothing on file for the container |
 | `unreadable` | no goods items could be read |
 
 Tolerances: cartons and duty rates exact; weights 0.5 kg or 0.5%; value $1 or 0.1%.
+
+**Goods under another code** (2026-11-30, after the first live reports): goods the product codes pair, declared under a different commodity code than ours, or with no code on one side, are ONE finding (`byCodeLeftOut`, `why: 'code_differs' | 'no_code'`) and are left out of the by-code sums. Left in, their cartons showed as missing under our code and extra under the entry's, though every carton was accounted for. A code we do not hold makes the verdict `incomplete`, not `differences`. The invoice check passes when every invoice we hold is cited: the entry citing more is not a difference.
+
+## The other papers (2026-11-30; `src/lib/customs-entry-evidence.js`, `loadEvidence`)
+
+The entry is also held against the container's documents, each the authority for one thing. They are the report's `documentChecks`, in this order:
+
+| Check | Authority for | From |
+|---|---|---|
+| `codes` | commodity codes and duty | JFPRO, or the clearance instructions sent |
+| `bol` | cartons and gross weight | the suppliers' telex releases (`shipment_telex_releases`) and any bill of lading a forwarder sent, read by Gemini once and kept in `customs_document_reads` (migration `2026-11-30_10`; without the table they are read every time). Per supplier; a whole-container line when every supplier has one |
+| `invoices` | value of the goods | the commercial invoices as the INVOICES tab read them (`shipment_payment_documents.extract_json`): goods + other charges, less factory QC sample lines (`_FQC`), against the entry's items that cite the invoice's number (else that supplier's items) |
+| `freight` | shipping cost | the freight invoice (a read invoice with a `freight` charge and no lines), else the freight on the Payments page: the entry's addition in that currency must be the ocean freight or the whole invoice |
+
+Each has a `status` (`ok`, `differs`, `partial`: only part could be checked, `none`: nothing on file) and `lines` of `figures` (`entry` beside `theirs`).
+
+**Who is right.** Our own rows price goods at units × our order price and count cartons from our records. Where the entry agrees with the invoice (or the difference is exactly a charge on it) or with the bill of lading, the difference is listed in `ourRecords`, not `reasons`: it is our record that wants correcting. With nothing in `reasons` the verdict is then `records_differ`.
 
 ## What "on file" is (`loadBasis`)
 

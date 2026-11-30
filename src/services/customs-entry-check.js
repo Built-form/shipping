@@ -35,10 +35,12 @@ const { isSourceMissing } = require('../lib/jportal');
 // read here: absent, not broken (1044 is "access denied to database").
 const unreadable = e => isSourceMissing(e) || (Boolean(e) && e.errno === 1044);
 
-// Flash reads a clean print well; Pro is the fallback, and the default for the
-// judgement, which is reasoning and not reading. Env overrides for retuning.
+// Flash reads a clean print well. The judgement is reasoning and not reading, so it has the
+// stronger model, which is also the read's fallback. Gemini 4 Neon since 2026-11-30 (the user's
+// choice after a trial of six judges on two live entries: same findings as 3.1 Pro, fuller
+// reasons and next steps; about a minute where Pro took half that). Env overrides for retuning.
 const READ_MODEL = process.env.CUSTOMS_ENTRY_READ_MODEL || 'gemini-3.8-flash';
-const JUDGE_MODEL = process.env.CUSTOMS_ENTRY_JUDGE_MODEL || 'gemini-3.1-pro-preview';
+const JUDGE_MODEL = process.env.CUSTOMS_ENTRY_JUDGE_MODEL || 'gemini-4-neon';
 // As the packing-list check: `priority` answers in seconds where the standard tier can take minutes.
 const GEMINI_TIER = process.env.CUSTOMS_ENTRY_GEMINI_TIER === undefined ? 'priority' : process.env.CUSTOMS_ENTRY_GEMINI_TIER.trim();
 const FALLBACK_MIN_MS = 120 * 1000;
@@ -133,27 +135,34 @@ const READ_SCHEMA = OBJ({
 const JUDGE_SYSTEM = `You check a UK import customs entry against what the importer has on file for that container, and write the verdict a logistics clerk will act on. You are given three things as JSON:
 - ENTRY: what the customs broker declared, as read from the document.
 - OURS: the importer's own rows for the container (what it told the broker, or what its own records say is in the container). "basis" says which, and "notes" say where a figure came from.
+- PAPERS: the entry set against the container's other documents, each the authority for one thing: "codes" (commodity codes and duty: JFPRO, or the clearance instructions sent), "bol" (bills of lading: cartons and gross weight), "invoices" (the suppliers' commercial invoices: the value of the goods), "freight" (the freight invoice: the shipping cost the entry adds). Each has a status ("ok", "differs", "partial": only part could be checked, "none": nothing on file) and lines.
 - NUMBERS: sums and differences already worked out by a program. Trust these figures. Do not redo the arithmetic and do not contradict it. "tolerances" are already allowed for: do not report rounding inside them.
 
-The broker groups and orders goods its own way: several of our rows may be one entry item, or one of our rows may be split across items. That alone is NOT a difference. What matters is the END RESULT: the same goods, under the same commodity codes and origin, with the same cartons, weights and value, at the same duty rate, so the same duty and VAT.
+The broker groups and orders goods its own way: several of our rows may be one entry item, or one of our rows may be split across items. That alone is NOT a difference. Before you call any carton, weight or value figure a difference, add up the lines on each side that are the same goods (NUMBERS.groups does this by product code): if the sums agree, the figures agree, however many lines each side used.
+
+NUMBERS.pairedUnderAnotherCode lists goods that are certainly the same on both sides (the product codes tie them) but sit under a different commodity code on the entry than on file, or have no code on one side. Report each of these ONCE, as a commodity-code finding ("code_differs"), or as a code we do not hold ("no_code": that is a gap in our records, an "info" finding, not the broker's error). Never also report their cartons, weight or value as missing or extra: those are accounted for when "figuresAgree" is true. What matters is the END RESULT: the same goods, under the same commodity codes and origin, with the same cartons, weights and value, at the same duty rate, so the same duty and VAT.
+
+WHO IS RIGHT. Our own rows price goods at units × our order price and count cartons from our own records, so they can be wrong where the papers are right. NUMBERS.reasons lists where the entry is NOT what a paper or JFPRO says: those are the entry's faults. NUMBERS.ourRecords lists where the entry AGREES with the invoice or the bill of lading and it is our own record that differs (an invoice charge for a printing plate or spare packaging, goods on our container record that did not ship): those are not faults of the entry. Report them as "info" findings that say what to correct on our side, never as critical or warning.
 
 verdict:
 - "match": every item corresponds to our rows and every figure agrees.
+- "records_differ": the entry agrees with the papers; only our own records differ (NUMBERS.ourRecords, and nothing in NUMBERS.reasons).
 - "same_result": grouped, ordered or described differently, or with a slip that changes nothing (a mistyped product code in a description), but the end result is the same.
-- "incomplete": nothing disagrees, but something essential could not be compared (NUMBERS.notCompared).
-- "differences": anything that changes, or may change, what is declared or paid: a commodity code or duty rate that is not ours; cartons, weight or value that do not agree; goods of ours that are not declared, or declared goods that are not ours; the wrong importer, container or invoice.
+- "incomplete": nothing disagrees, but a commodity code, duty rate, carton count, gross weight or value could not be compared. Use it only when NUMBERS.verdict is "incomplete". Freight or an invoice number that could not be compared is NOT a reason: when NUMBERS.verdict is "match" and you see nothing else wrong, the verdict is "match".
+- "differences": the entry is not what a paper or JFPRO says (NUMBERS.reasons): a commodity code or duty rate that is not ours; a value that is not the commercial invoice's; cartons or weight that are not the bill of lading's; freight that is not the freight invoice's; goods of ours that are not declared, or declared goods that are on no paper; the wrong importer or container.
 
 items: for EVERY entry item, which of our rows it covers (ourRows: the "row" numbers of OURS; empty if none), a status ("match", "same_result", "differs", "not_ours") and a short note only when there is something to say.
 
 findings: one for each thing a person should look at, most serious first. Nothing to report is a valid answer: an empty list.
 - severity "critical": changes duty or VAT, or is a compliance risk (a wrong commodity code or origin, goods not declared, the wrong importer). "warning": a figure that disagrees and needs checking. "info": worth knowing, changes nothing.
 - field: what it is about ("commodity code", "value", "cartons", "product code", "importer", ...). itemNo: the entry item, or null for the whole entry.
-- entry and ours: what each side says, as short text with units.
-- explanation: what is different and the most likely reason, when the figures point to one. A value divided by our units (a row's "units", when OURS gives them; else its cartons) gives the price each side used: say both. A product code printed on the entry that is not ours but is one keystroke from one of ours (NUMBERS.groups[].possibleTypos), where the figures only add up with ours, is probably a typo: say so. A row of ours that no item covers, whose cartons and value are exactly what the entry is short by, was probably not declared (or did not ship): say which.
+- entry and ours: what each side says, in a few words with units (no more than ten words each: the explanation carries the rest).
+- For a finding that rests on a paper, name it (the invoice number, the bill of lading number) so the clerk can open it.
+- explanation: what is different and the most likely reason, when the figures point to one. PAPERS' notes often give the reason outright (the entry is short by exactly one invoice line; the difference is a named charge): use it. A value divided by our units (a row's "units", when OURS gives them; else its cartons) gives the price each side used: say both. A product code printed on the entry that is not ours but is one keystroke from one of ours (NUMBERS.groups[].possibleTypos), where the figures only add up with ours, is probably a typo: say so. A row of ours that no item covers, whose cartons and value are exactly what the entry is short by, was probably not declared (or did not ship): say which.
 - effect: what it changes in pounds, taken from NUMBERS' "approx" figures (valueGbp, dutyGbp, vatGbp) and from nowhere else; "none" when it changes nothing; null when NUMBERS gives no such figure.
 Also look at what the sums do not: is the importer the right company; does anything in the entry look out of place (an unexpected procedure, preference, VAT rate or tax type). Do not invent differences. Do not explain customs terms the clerk does not need.
 
-summary: two to four plain sentences. Start with the answer: does it match, come to the same result, or differ, and why in one clause. Then the one or two things to do, if any. No customs jargon without saying what it means, no headings, no lists.`;
+summary: two to four plain sentences, no more than 70 words in all: the detail belongs in the findings. Start with the answer: does it match, come to the same result, or differ, and why in one clause. Then the one or two things to do, if any. No customs jargon without saying what it means, no headings, no lists.`;
 
 const JUDGE_SCHEMA = OBJ({
     verdict: { type: 'string', enum: C.VERDICTS },
@@ -256,10 +265,12 @@ function judgeInput({ entry, basis, rows, container, comparison }) {
                 dutyPercent: r.dutyPercent, invoiceNumbers: r.invoiceNumbers, notes: r.notes,
             })),
         },
+        PAPERS: Object.fromEntries(comparison.documentChecks.map(c => [c.key, { authorityFor: c.what, status: c.status, note: c.note, lines: c.lines }])),
         NUMBERS: {
-            verdict: comparison.verdict, reasons: comparison.reasons, notCompared: comparison.notCompared,
+            verdict: comparison.verdict, reasons: comparison.reasons, ourRecords: comparison.ourRecords, notCompared: comparison.notCompared,
             tolerances: { cartons: 'exact', dutyRate: 'exact', kg: '0.5 kg or 0.5%', value: '1.00 or 0.1%' },
-            wholeContainer: comparison.header, byCommodityCode: comparison.byCode, groups: comparison.groups, entryAddsUp: comparison.selfCheck,
+            wholeContainer: comparison.header, byCommodityCode: comparison.byCode, pairedUnderAnotherCode: comparison.leftOut,
+            groups: comparison.groups, entryAddsUp: comparison.selfCheck,
         },
     };
 }
@@ -269,7 +280,7 @@ async function judgeEntry({ entry, basis, rows, container, comparison, model = n
     const out = await callModel({
         label: 'judge',
         models: [model || JUDGE_MODEL, READ_MODEL],
-        contents: [{ text: `ENTRY, OURS and NUMBERS follow as one JSON object.\n\n${JSON.stringify(judgeInput({ entry, basis, rows, container, comparison }))}` }],
+        contents: [{ text: `ENTRY, OURS, PAPERS and NUMBERS follow as one JSON object.\n\n${JSON.stringify(judgeInput({ entry, basis, rows, container, comparison }))}` }],
         system: JUDGE_SYSTEM, schema: JUDGE_SCHEMA, maxOutputTokens: 16384, deadline,
     });
     return { judgement: out.parsed, modelUsed: out.modelUsed };
@@ -281,13 +292,16 @@ async function judgeEntry({ entry, basis, rows, container, comparison, model = n
  * says so (`no_basis` / `unreadable`). A judge that cannot be had leaves the
  * sums' verdict standing, and `models.judgeError` says why.
  */
-async function assess({ entry, basis, container = null, readModel = null, judgeModel = null, deadline = null }) {
+async function assess({ entry, basis, container = null, evidence = null, readModel = null, judgeModel = null, deadline = null }) {
     const models = { read: readModel, judge: null };
     if (!entry.items.length || basis.kind === 'none' || !(basis.rows || []).length) {
         return C.buildReport({ entry, basis, container, comparison: null, judgement: null, models });
     }
     const rows = C.normaliseOurs(basis.rows);
-    const comparison = C.compare({ entry, rows, container, containerCostUsd: basis.containerCostUsd ?? null });
+    const comparison = C.compare({
+        entry, rows, container, containerCostUsd: basis.containerCostUsd ?? null, evidence,
+        codesFrom: basis.kind === 'sheet' ? 'the clearance instructions sent' : 'JFPRO',
+    });
     let judgement = null;
     try {
         const out = await judgeEntry({ entry, basis, rows, container, comparison, model: judgeModel, deadline });
@@ -554,7 +568,7 @@ async function liveRows(conn, shipment, readCountry) {
     });
     if (lists.length) notes.push(`Packing list${lists.length === 1 ? '' : 's'} read for this container: ${lists.length}.`);
     else notes.push('No packing list has been read for this container: cartons and weights are our own carton specs.');
-    notes.push('Values are units × our order price, in dollars. Freight is not compared: no clearance instructions hold the container\'s cost.');
+    notes.push('Our values are units × our order price, in dollars.');
     return { rows, notes };
 }
 
@@ -594,6 +608,178 @@ async function loadBasis(conn, shipment) {
     };
 }
 
+// ── The container's other papers (src/lib/customs-entry-evidence.js) ─────
+
+const BOL_SYSTEM = `You read BILLS OF LADING (ocean, house or master, or a sea waybill; often stamped "TELEX RELEASE" or "SURRENDERED") and return structured JSON. Copy what is printed; never calculate, never guess. Null (or an empty list) when the document does not print it.
+- documentType: "bill_of_lading" when this is a bill of lading or sea waybill, else "other".
+- blNumber: the bill of lading number.
+- shipper and consignee: the company names only, without addresses.
+- vessel: the ocean vessel's name, without the voyage number.
+- containerNumbers: every container number printed (4 letters and 7 digits), without the seal number.
+- packages: the TOTAL number of packages on this bill of lading, as a whole number ("917 CTNS" -> 917). packageKind: the unit as printed ("CTNS", "CARTONS", "PALLETS").
+- grossKg: the TOTAL gross weight in kilograms. cbm: the TOTAL measurement in cubic metres.
+- portOfLoading and portOfDischarge.
+Copy digits exactly.`;
+
+const BOL_SCHEMA = OBJ({
+    documentType: { type: 'string', enum: ['bill_of_lading', 'other'] },
+    blNumber: S('string'),
+    shipper: S('string'),
+    consignee: S('string'),
+    vessel: S('string'),
+    containerNumbers: LIST({ type: 'string' }),
+    packages: S('integer'),
+    packageKind: S('string'),
+    grossKg: S('number'),
+    cbm: S('number'),
+    portOfLoading: S('string'),
+    portOfDischarge: S('string'),
+});
+
+const words = v => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(/\s+/g, ' ').trim() : '');
+/** A bill of lading as it was read, cleaned. */
+const billOfLadingOf = p => ({
+    isBillOfLading: p && p.documentType === 'bill_of_lading',
+    blNumber: words(p && p.blNumber) || null,
+    shipper: words(p && p.shipper) || null,
+    vessel: words(p && p.vessel) || null,
+    containerNumbers: Array.isArray(p && p.containerNumbers) ? p.containerNumbers.map(words).filter(Boolean) : [],
+    packages: Number.isInteger(figure(p && p.packages)) ? figure(p.packages) : null,
+    packageKind: words(p && p.packageKind) || null,
+    grossKg: figure(p && p.grossKg),
+    cbm: figure(p && p.cbm),
+});
+
+/**
+ * What else is on file for a container that a customs entry can be held
+ * against: the suppliers' commercial invoices and the forwarder's freight
+ * invoice as the INVOICES tab read them (shipment_payment_documents), the
+ * freight on the Payments page, and its bills of lading (the suppliers' telex
+ * releases, and any a forwarder sent) with their readings where they were read
+ * before (customs_document_reads). A table that is not there gives nothing.
+ * → { invoices, freight, freightExtras, bols }
+ */
+async function loadEvidence(conn, shipment) {
+    const out = { invoices: [], freight: [], freightExtras: [], bols: [] };
+    const soft = async (fn) => { try { await fn(); } catch (e) { if (!unreadable(e)) throw e; } };
+
+    await soft(async () => {
+        const [docs] = await conn.query(
+            `SELECT id, supplier_name, filename, extract_json FROM shipment_payment_documents
+              WHERE shipment_id = ? AND deleted_at IS NULL AND extract_status = 'succeeded' ORDER BY id DESC`,
+            [shipment.id]
+        );
+        const seen = new Set();
+        for (const d of docs) {
+            const x = parseJson(d.extract_json) || {};
+            const charges = (Array.isArray(x.otherCharges) ? x.otherCharges : [])
+                .map(c => ({ kind: words(c && c.kind).toLowerCase() || 'other', amount: figure(c && c.amount), description: words(c && c.description) || null }))
+                .filter(c => c.amount !== null);
+            const lines = (Array.isArray(x.lines) ? x.lines : [])
+                .map(l => ({ jfCode: baseCode((l && (l.jfCode || l.sku)) || ''), sku: words(l && l.sku), amount: figure(l && l.amount) }))
+                .filter(l => l.amount !== null);
+            const isFreight = !lines.length && charges.some(c => c.kind === 'freight');
+            if (!isFreight && !lines.length) continue;
+            const number = words(x.invoiceNumber) || null;
+            // The newest upload of an invoice is the one that stands.
+            const key = `${isFreight ? 'f' : 'c'}|${number ? number.toUpperCase().replace(/[^A-Z0-9]/g, '') : d.id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const currency = words(x.currency).toUpperCase() || null;
+            const chargeTotal = round(charges.reduce((a, c) => a + c.amount, 0), 2);
+            if (isFreight) {
+                const freight = charges.filter(c => c.kind === 'freight');
+                out.freight.push({
+                    id: Number(d.id), supplier: d.supplier_name || null, filename: d.filename, invoiceNumber: number, currency,
+                    total: figure(x.totalAmount) ?? chargeTotal, freight: round(freight.reduce((a, c) => a + c.amount, 0), 2), charges,
+                });
+            } else {
+                const goods = figure(x.lineTotal) ?? round(lines.reduce((a, l) => a + l.amount, 0), 2);
+                out.invoices.push({
+                    id: Number(d.id), supplier: d.supplier_name || null, filename: d.filename, invoiceNumber: number, currency,
+                    goods, total: round(goods + chargeTotal, 2), charges, lines,
+                });
+            }
+        }
+    });
+    await soft(async () => {
+        const [rows] = await conn.query(
+            `SELECT supplier_name, amount, currency FROM payment_extras WHERE shipment_id = ? AND kind = 'freight' AND deleted_at IS NULL ORDER BY id`,
+            [shipment.id]
+        );
+        out.freightExtras = rows.map(r => ({ supplier: r.supplier_name || null, amount: figure(r.amount), currency: words(r.currency).toUpperCase() || null })).filter(r => r.amount !== null);
+    });
+    await soft(async () => {
+        const [rows] = await conn.query(
+            `SELECT id, supplier_name, filename, s3_key, content_type FROM shipment_telex_releases WHERE shipment_id = ? AND deleted_at IS NULL ORDER BY id`,
+            [shipment.id]
+        );
+        for (const r of rows) out.bols.push({ id: `telex:${r.id}`, source: 'telex', supplier: r.supplier_name || null, filename: r.filename, s3Key: r.s3_key, contentType: r.content_type || 'application/pdf', read: null });
+    });
+    await soft(async () => {
+        const [rows] = await conn.query(
+            `SELECT id, forwarder_name, filename, s3_key, content_type FROM shipment_forwarder_documents
+              WHERE shipment_id = ? AND deleted_at IS NULL AND kind = 'bill_of_lading' ORDER BY id`,
+            [shipment.id]
+        );
+        for (const r of rows) out.bols.push({ id: `forwarder:${r.id}`, source: 'forwarder', supplier: null, filename: r.filename, s3Key: r.s3_key, contentType: r.content_type || 'application/pdf', read: null });
+    });
+    if (out.bols.length) {
+        await soft(async () => {
+            const [rows] = await conn.query(`SELECT s3_key, extract_json FROM customs_document_reads WHERE kind = 'bill_of_lading' AND s3_key IN (?)`, [out.bols.map(b => b.s3Key)]);
+            const kept = new Map(rows.map(r => [r.s3_key, parseJson(r.extract_json)]));
+            for (const b of out.bols) if (kept.has(b.s3Key) && kept.get(b.s3Key)) b.read = billOfLadingOf(kept.get(b.s3Key));
+        });
+    }
+    return out;
+}
+
+/**
+ * Reads every bill of lading not read before (`fetch(bol)` → its bytes), side
+ * by side. Never throws: one that cannot be fetched or read keeps `read: null`
+ * and says why in `error`. A fresh reading is marked `raw`, to be kept.
+ */
+async function readBillsOfLading(bols, fetch, deadline = null) {
+    await Promise.all((bols || []).filter(b => !b.read).map(async (b) => {
+        try {
+            const bytes = await fetch(b);
+            const out = await callModel({
+                label: 'bill-of-lading',
+                models: [READ_MODEL, JUDGE_MODEL],
+                contents: [
+                    { text: 'Read this bill of lading per the schema.' },
+                    { inlineData: { mimeType: b.contentType || 'application/pdf', data: bytes.toString('base64') } },
+                ],
+                system: BOL_SYSTEM, schema: BOL_SCHEMA, maxOutputTokens: 8192, deadline,
+            });
+            b.raw = out.parsed;
+            b.model = out.modelUsed;
+            b.read = billOfLadingOf(out.parsed);
+            if (!b.read.isBillOfLading) { b.read = null; b.error = 'not a bill of lading'; }
+        } catch (e) {
+            b.error = String(e.code || e.message || 'not read').slice(0, 120);
+            log.warn('[customs-entry-check] bill of lading not read', { file: b.filename, error: b.error });
+        }
+    }));
+    return bols;
+}
+
+/** Keeps the fresh readings, so a bill of lading is read once (migration 2026-11-30_10). A missing table keeps nothing. */
+async function keepBillOfLadingReads(conn, bols) {
+    for (const b of (bols || []).filter(x => x.raw)) {
+        try {
+            await conn.query(
+                `INSERT INTO customs_document_reads (s3_key, kind, extract_json, model) VALUES (?, 'bill_of_lading', ?, ?)
+                 ON DUPLICATE KEY UPDATE extract_json = VALUES(extract_json), model = VALUES(model), read_at = UTC_TIMESTAMP()`,
+                [b.s3Key, JSON.stringify(b.raw), b.model || null]
+            );
+        } catch (e) {
+            if (!unreadable(e)) throw e;
+            return;
+        }
+    }
+}
+
 // ── A kept check (customs_entry_checks, src/services/customs-entry-routes.js) ──
 
 /**
@@ -620,12 +806,13 @@ async function runCustomsEntryCheck(pool, { id, fetchFile, deadline = null } = {
     let row;
     let shipment;
     let basis;
+    let evidence;
     try {
-        ({ row, shipment, basis } = await withConn(async (conn) => {
+        ({ row, shipment, basis, evidence } = await withConn(async (conn) => {
             const [rows] = await conn.query('SELECT * FROM customs_entry_checks WHERE id = ?', [id]);
             if (!rows[0]) return {};
             const found = await findShipment(conn, { shipmentId: rows[0].shipment_id });
-            return { row: rows[0], shipment: found, basis: found ? await loadBasis(conn, found) : null };
+            return { row: rows[0], shipment: found, basis: found ? await loadBasis(conn, found) : null, evidence: found ? await loadEvidence(conn, found) : null };
         }));
     } catch (e) {
         log.error('[customs-entry-check] could not load', { id, error: e.message });
@@ -645,8 +832,13 @@ async function runCustomsEntryCheck(pool, { id, fetchFile, deadline = null } = {
     let read;
     let report;
     try {
-        read = await readEntry({ bytes, contentType: row.content_type, deadline });
-        report = await assess({ entry: read.entry, basis, container: shipment, readModel: read.modelUsed, deadline });
+        // The entry and the bills of lading not read before are read side by side; a bill of lading that cannot be read is said, not fatal.
+        const [entryRead] = await Promise.all([
+            readEntry({ bytes, contentType: row.content_type, deadline }),
+            readBillsOfLading(evidence.bols, b => fetchFile({ bucket: 'ours', s3_key: b.s3Key }), deadline),
+        ]);
+        read = entryRead;
+        report = await assess({ entry: read.entry, basis, container: shipment, evidence, readModel: read.modelUsed, deadline });
     } catch (e) {
         log.warn('[customs-entry-check] check failed', { id, code: e.code, error: e.message });
         return fail(e.code || 'MODEL_CALL_FAILED', e.message);
@@ -665,10 +857,11 @@ async function runCustomsEntryCheck(pool, { id, fetchFile, deadline = null } = {
         log.error('[customs-entry-check] could not write the report', { id, error: e.message });
         return fail('WRITE_FAILED', e.message);
     }
+    await withConn(conn => keepBillOfLadingReads(conn, evidence.bols)).catch(e => log.warn('[customs-entry-check] bill of lading readings not kept', { id, error: e.message }));
     return { ok: true, verdict: report.verdict };
 }
 
 module.exports = {
     READ_MODEL, JUDGE_MODEL,
-    readEntry, judgeEntry, judgeInput, assess, findShipment, loadBasis, runCustomsEntryCheck,
+    readEntry, judgeEntry, judgeInput, assess, findShipment, loadBasis, loadEvidence, readBillsOfLading, runCustomsEntryCheck,
 };

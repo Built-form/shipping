@@ -46,6 +46,7 @@ async function main() {
     const conn = await getPool().getConnection();
     let shipment = null;
     let basis;
+    let evidence = null;
     try {
         const named = argVal('--shipment') ? { shipmentId: Number(argVal('--shipment')) } : argVal('--container') ? { container: argVal('--container') } : null;
         if (named) shipment = await K.findShipment(conn, named);
@@ -53,11 +54,22 @@ async function main() {
         basis = shipment
             ? await K.loadBasis(conn, shipment)
             : { kind: 'none', label: `nothing: no container of ours is ${named ? Object.values(named)[0] : (entry.containerNumbers.join(', ') || 'named on the entry')}`, sheet: null, rows: [], containerCostUsd: null, notes: [] };
+        // The container's other papers: its invoices as the INVOICES tab read them, and its bills of lading.
+        if (shipment) evidence = await K.loadEvidence(conn, shipment);
     } finally {
         conn.release();
     }
+    if (evidence && evidence.bols.some(b => !b.read)) {
+        // A bill of lading not read before is read now, from our document bucket. Nothing is kept from here.
+        const { S3Client, GetObjectCommand } = require('@aws-sdk/client-s3');
+        const s3 = new S3Client({ region: process.env.AWS_REGION || 'eu-north-1' });
+        await K.readBillsOfLading(evidence.bols, async (b) => {
+            const obj = await s3.send(new GetObjectCommand({ Bucket: process.env.PO_DOCS_BUCKET, Key: b.s3Key }));
+            return Buffer.from(await obj.Body.transformToByteArray());
+        });
+    }
 
-    const report = await K.assess({ entry, basis, container: shipment, readModel: read.modelUsed });
+    const report = await K.assess({ entry, basis, container: shipment, evidence, readModel: read.modelUsed });
     report.file = path.basename(file);
 
     const out = argVal('--out');
