@@ -13101,7 +13101,7 @@ registerForwarderUploadRoutes(app, {
 });
 
 // Every document, with what it belongs to, and a link to open one
-// (docs/files.md). Reads only.
+// (docs/files.md). All it writes is who took a QC report in a ZIP.
 registerFileRoutes(app, {
     withConnection,
     ready: async () => {

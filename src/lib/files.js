@@ -44,6 +44,13 @@ const PORTAL_KEEP_DAYS = 180;
 // route that does it and the link route refuses it.
 const OWN_ROUTE = Object.freeze(['qc-report', 'packing-list', 'transfer']);
 
+// What the link route gives for a ZIP of a record's files, and only for one. A
+// QC report's own route writes the row that opens the QC sign-off; a report
+// among fifty others in a ZIP has not been looked at, so the link route writes
+// a row of its own instead. A packing list in a ZIP uses its own route: nothing
+// goes by that row. A supplier's file is never in one.
+const BUNDLE_ONLY = Object.freeze(['qc-report']);
+
 // ── Small helpers ───────────────────────────────────────────────────────
 
 const clean = (v) => { const s = String(v ?? '').trim(); return s || null; };
@@ -293,6 +300,7 @@ const SOURCES = Object.freeze({
         from: () => 'qc_reports d',
         where: () => "d.deleted_at IS NULL AND d.status <> 'awaiting_upload'",
         columns: `d.id, d.filename, d.content_type, d.file_size, d.supplier, d.uploaded_by_email, ${iso('d.created_at')}`,
+        linkColumns: 'd.s3_key',
         also: 'SELECT qc_report_id, order_id, jf_code, lot_number FROM order_qc_reports',
         file: r => ({ ...named(r), type: 'qc_report', widen: false }),
         link: (r, L, x) => {
@@ -302,6 +310,7 @@ const SOURCES = Object.freeze({
         refs: (r, R, x) => {
             for (const a of x.also) if (Number(a.qc_report_id) === Number(r.id)) { R.add('jf', a.jf_code); R.add('lot', a.lot_number); }
         },
+        target: filedTarget,
     },
     'visit-file': {
         from: () => 'qc_visit_attachments d LEFT JOIN qc_visits v ON v.id = d.visit_id',
@@ -403,7 +412,8 @@ const FILE_TYPES = Object.freeze([
 
 const stateOf = (source, row) => (SOURCES[source].state ? SOURCES[source].state(row) : 'filed');
 const isSource = s => typeof s === 'string' && Object.hasOwn(SOURCES, s);
-const isLinkSource = s => isSource(s) && !OWN_ROUTE.includes(s);
+/** Whether the link route opens a source's files. `bundle`: for a ZIP. */
+const isLinkSource = (s, { bundle = false } = {}) => isSource(s) && (!OWN_ROUTE.includes(s) || (bundle === true && BUNDLE_ONLY.includes(s)));
 
 const sql = (source, jp, columns) => `SELECT ${columns} FROM ${SOURCES[source].from(jp)} WHERE (${SOURCES[source].where(jp)})`;
 /** Every row of a source the page may show. */
@@ -416,8 +426,8 @@ const oneSql = (source, jp) => `${sql(source, jp, [SOURCES[source].columns, SOUR
  * etag } ('ours' | 'portal'; an etag to compare, or null), { text, name, type }
  * for a file kept as text, or null when there is nothing to open.
  */
-function targetOf(source, row, part = null) {
-    if (!isLinkSource(source) || !row || !stateOf(source, row)) return null;
+function targetOf(source, row, part = null, opts = {}) {
+    if (!isLinkSource(source, opts) || !row || !stateOf(source, row)) return null;
     return SOURCES[source].target(row, part);
 }
 
@@ -763,6 +773,6 @@ function sourceFailure(e) {
 }
 
 module.exports = {
-    MAX_INDEX_BYTES, OWN_ROUTE, SOURCES, FILE_TYPES, RECORD_SQL, PAYMENT_SQL, CHECKS_SQL, photoForwarderSql,
+    MAX_INDEX_BYTES, OWN_ROUTE, BUNDLE_ONLY, SOURCES, FILE_TYPES, RECORD_SQL, PAYMENT_SQL, CHECKS_SQL, photoForwarderSql,
     listSql, oneSql, isSource, isLinkSource, targetOf, buildIndex, sourceFailure, texts,
 };

@@ -9,15 +9,18 @@
 //          { generatedAt, files, containers, purchaseOrders, payments,
 //            forwarders, onBoard, unavailable }
 //          unavailable: what could not be read, by source. Never silent.
-//   GET /api/v1/files/:source/:id/link[?part=csv][&disposition=inline|attachment]
+//   GET /api/v1/files/:source/:id/link[?part=csv][&disposition=inline|attachment][&purpose=bundle]
 //          a five-minute link to a file: { url, filename, contentType,
 //          expiresAt, changed }, or { text, filename, contentType } for a
 //          clearance sheet, which is kept as text. Not for a QC report, a
 //          packing list or a supplier's file: opening those is recorded, by
 //          their own routes.
+//          purpose=bundle: for a ZIP of a record's files. Always a download,
+//          and gives a QC report too, recorded as qc_report_bulk_downloaded:
+//          not the row its own route writes, which opens the QC sign-off.
 //
-// Both are for any signed-in user, as every read of these documents is. Neither
-// writes anything. Every refusal carries `error` and `code`: ShipLine takes a
+// Both are for any signed-in user, as every read of these documents is. That
+// audit row is all either writes. Every refusal carries `error` and `code`: ShipLine takes a
 // 404 without `error` for a route that is not deployed.
 //
 // The rules and every query are in src/lib/files.js. Registered from orders.js;
@@ -25,6 +28,7 @@
 
 const { GetObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
+const { recordAuditStrict } = require('../lib/audit');
 const F = require('../lib/files');
 const { jportalSchema } = require('../lib/jportal');
 const { INLINE_TYPES, baseType, contentDisposition, viewResponseParams } = require('../lib/qc-file-types');
@@ -150,8 +154,10 @@ function registerFileRoutes(app, deps) {
 
     app.get('/api/v1/files/:source/:id/link', route('GET /files/:source/:id/link', async (req, res) => {
         const { source } = req.params;
-        const { part, disposition = 'inline' } = req.query;
-        if (!F.isLinkSource(source)) {
+        const { part, disposition = 'inline', purpose } = req.query;
+        if (purpose !== undefined && purpose !== 'bundle') throw new Refusal(400, 'BAD_PURPOSE', 'purpose can only be bundle.');
+        const bundle = purpose === 'bundle';
+        if (!F.isLinkSource(source, { bundle })) {
             throw new Refusal(400, 'BAD_SOURCE', F.isSource(source) ? 'This kind of file is opened by its own route, which records it.' : 'There is no such kind of file.');
         }
         const id = /^[1-9]\d*$/.test(req.params.id) ? Number(req.params.id) : NaN;
@@ -168,9 +174,9 @@ function registerFileRoutes(app, deps) {
             throw new Refusal(503, 'SOURCE_UNAVAILABLE', 'This kind of file cannot be read on this server.');
         }
         const row = rows[0] || null;
-        const target = F.targetOf(source, row, part || null);
+        const target = F.targetOf(source, row, part || null, { bundle });
         if (!target) {
-            if (part && F.targetOf(source, row)) throw new Refusal(400, 'BAD_PART', 'This file has no CSV.');
+            if (part && F.targetOf(source, row, null, { bundle })) throw new Refusal(400, 'BAD_PART', 'This file has no CSV.');
             throw new Refusal(404, 'NOT_FOUND', 'File not found: it may have been removed, replaced or filed since the list was loaded.');
         }
         if (target.text !== undefined) {
@@ -200,10 +206,21 @@ function registerFileRoutes(app, deps) {
             return;
         }
 
+        // The file is there, so it is about to be given: say who took it, first.
+        // If that cannot be written, there is no link. recordAuditStrict, and
+        // not passed in: recordAudit hides its errors, so the link would go
+        // out with nothing recorded.
+        if (bundle && F.BUNDLE_ONLY.includes(source)) {
+            await withConnection(conn => recordAuditStrict(conn, {
+                entityType: 'qc_report', entityId: id, action: 'qc_report_bulk_downloaded', before: null,
+                after: { filename: target.name }, userEmail: req.userEmail,
+            }));
+        }
+
         // The type is ours to say, never the one stored with the object: a type
         // that is not known to be safe to show is downloaded instead.
         const type = baseType(target.type);
-        const view = disposition === 'attachment' && INLINE_TYPES.has(type)
+        const view = (bundle || disposition === 'attachment') && INLINE_TYPES.has(type)
             ? { ResponseContentType: type, ResponseContentDisposition: contentDisposition('attachment', target.name) }
             : viewResponseParams(target.name, target.type);
         const url = await getSignedUrl(s3, new GetObjectCommand({

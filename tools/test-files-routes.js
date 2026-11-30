@@ -42,12 +42,15 @@ const NAMES = new Map([
     ['START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY', 'start'],
     ['SELECT @@transaction_isolation AS level', 'isolation'],
     ['ROLLBACK', 'rollback'],
+    // What src/lib/audit.js writes: the real helper runs here, not a copy of it.
+    ['INSERT INTO audit_log (entity_type, entity_id, action, before_json, after_json, user_email) VALUES (?, ?, ?, ?, ?, ?)', 'audit'],
 ]);
 
 function build({ answers = {}, head = {}, deps = {}, env = { PI_UPLOADS_BUCKET: 'portal-bucket' } } = {}) {
     const asked = [];
     const log = [];
     const s3Calls = [];
+    const audits = [];
     const state = { held: 0, most: 0, opened: 0, destroyed: 0, targetsAskedOn: null, targetLines: null };
     const conn = {
         query: async (sql, params) => {
@@ -56,6 +59,10 @@ function build({ answers = {}, head = {}, deps = {}, env = { PI_UPLOADS_BUCKET: 
             asked.push({ name, params });
             const a = Object.hasOwn(answers, name) ? answers[name] : name === 'isolation' ? [{ level: 'REPEATABLE-READ' }] : [];
             if (a instanceof Error) throw a;
+            if (name === 'audit') {
+                const [entityType, entityId, action, before, after, userEmail] = params;
+                audits.push({ entityType, entityId, action, before, after: JSON.parse(after), userEmail, s3Before: s3Calls.map(x => x.name) });
+            }
             return [typeof a === 'function' ? a(params) : a];
         },
         destroy: () => { state.destroyed++; },
@@ -69,7 +76,7 @@ function build({ answers = {}, head = {}, deps = {}, env = { PI_UPLOADS_BUCKET: 
     };
     const app = express();
     app.use(compression());
-    app.use((req, res, next) => { req.userType = req.get('x-test-user') || 'standard'; next(); });
+    app.use((req, res, next) => { req.userType = req.get('x-test-user') || 'standard'; req.userEmail = `${req.userType}@us.example`; next(); });
     registerFileRoutes(app, {
         withConnection: async (fn) => {
             state.held++; state.opened++; state.most = Math.max(state.most, state.held);
@@ -95,7 +102,7 @@ function build({ answers = {}, head = {}, deps = {}, env = { PI_UPLOADS_BUCKET: 
         const text = Buffer.from(r.body, r.isBase64Encoded ? 'base64' : 'utf8').toString();
         return { status: r.statusCode, headers: r.headers, body: /json/.test(r.headers['content-type'] || '') ? JSON.parse(text) : text };
     };
-    return { call, raw, asked, names: () => asked.map(a => a.name), log, s3Calls, state, conn };
+    return { call, raw, asked, names: () => asked.map(a => a.name), log, s3Calls, audits, state, conn };
 }
 
 const PI = { id: 2, purchase_order_id: 1, filename: 'PI-PRIVATE.pdf', s3_key: 'pi/k/PI.pdf', content_type: 'application/pdf', file_size: 11, uploaded_by_email: 'a@us.com', at_iso: AT };
@@ -249,6 +256,7 @@ test('the app sends answers the way these tests do', () => {
     assert.ok(ORDERS_JS.replace(/\s+/g, ' ').includes(`serverless(app, { binary: [${ADAPTER.binary.map(b => `'${b}'`).join(', ')}],`));
     assert.ok(ORDERS_JS.includes('app.use(compression());'));
     assert.equal((ORDERS_JS.match(/registerFileRoutes\(app, \{/g) || []).length, 1);
+    assert.match(ORDERS_JS.replace(/\s+/g, ' '), /registerFileRoutes\(app, \{[^}]*\}, s3, poBucket: PO_BUCKET, loadSupplierPaymentTargets, log, \}\);/);
 });
 
 test('the checking tool loads nothing that opens a connection of the app: orders.js writes as it loads', () => {
@@ -377,6 +385,64 @@ test('link: only safe types open in the browser, as that type whatever S3 holds;
     }
     const odd = await open('pi', plain(1, { filename: 'a"\r\nSet-Cookie: x.pdf' }));
     assert.equal(/[\r\n]/.test(signed(odd.body.url).q.get('response-content-disposition')), false);
+});
+
+// ── In a ZIP of a record's files ────────────────────────────────────────
+
+const REPORT = plain(1, { filename: 'QC report.pdf', s3_key: 'qc-reports/u/r.pdf' });
+
+test('bundle: a QC report is recorded as a bulk download, and never as the view that opens the QC sign-off', async () => {
+    for (const user of ['admin', 'standard', 'accountant']) for (const query of ['?purpose=bundle', '?purpose=bundle&disposition=inline', '?disposition=attachment&purpose=bundle']) {
+        const r = await open('qc-report', REPORT, { query, user });
+        assert.equal(r.status, 200, `${user} ${query}`);
+        // Always a download: shown in the browser it would be a view.
+        assert.match(signed(r.body.url).q.get('response-content-disposition'), /^attachment;/);
+        assert.deepEqual(signed(r.body.url).key, 'qc-reports/u/r.pdf');
+        // One row, written once the file was found and before the link was made.
+        assert.deepEqual(r.t.audits, [{
+            entityType: 'qc_report', entityId: 1, action: 'qc_report_bulk_downloaded', before: null,
+            after: { filename: 'QC report.pdf' }, userEmail: `${user}@us.example`, s3Before: ['HeadObjectCommand'],
+        }]);
+        assert.equal(r.t.state.most, 1);
+        assert.equal(r.t.s3Calls[0].held, 0);
+    }
+});
+
+test('bundle: with no record of it there is no link, and nothing is recorded for a file that is not given', async () => {
+    const unaudited = build({ answers: { 'one:qc-report': [REPORT], audit: sqlError(1146) }, head: { HeadObjectCommand: {} } });
+    const r = await unaudited.call('/api/v1/files/qc-report/1/link?purpose=bundle');
+    assert.deepEqual([r.status, r.body.code, 'url' in r.body], [500, 'INTERNAL', false]);
+    const gone = await open('qc-report', REPORT, { query: '?purpose=bundle', head: { HeadObjectCommand: Object.assign(new Error('x'), { name: 'NotFound' }) } });
+    assert.deepEqual([gone.status, gone.body.code, gone.t.audits], [410, 'GONE', []]);
+    const hidden = await open('qc-report', null, { query: '?purpose=bundle' });
+    assert.deepEqual([hidden.status, hidden.body.code, hidden.t.audits], [404, 'NOT_FOUND', []]);
+    const down = await open('qc-report', REPORT, { query: '?purpose=bundle', head: { HeadObjectCommand: Object.assign(new Error('x'), { name: 'SlowDown', $metadata: { httpStatusCode: 503 } }) } });
+    assert.deepEqual([down.status, down.t.audits], [502, []]);
+});
+
+test('bundle: packing lists and suppliers\' files keep their own routes; a QC report asked for on its own does too', async () => {
+    for (const url of ['packing-list/1/link?purpose=bundle', 'transfer/1/link?purpose=bundle', 'nope/1/link?purpose=bundle', 'qc-report/1/link', 'qc-report/1/link?disposition=attachment']) {
+        const t = build();
+        const r = await t.call(`/api/v1/files/${url}`);
+        assert.deepEqual([r.status, r.body.code, t.asked, t.audits], [400, 'BAD_SOURCE', [], []], url);
+    }
+    for (const q of ['purpose=', 'purpose=BUNDLE', 'purpose=view', 'purpose=bundle&purpose=bundle']) {
+        for (const source of ['pi', 'qc-report']) {
+            const t = build();
+            const r = await t.call(`/api/v1/files/${source}/1/link?${q}`);
+            assert.deepEqual([r.status, r.body.code, t.asked], [400, 'BAD_PURPOSE', []], `${source} ${q}`);
+        }
+    }
+});
+
+test('bundle: any other file is a plain download, and is recorded no more than it is today', async () => {
+    const r = await open('pi', plain(1), { query: '?purpose=bundle' });
+    assert.deepEqual([r.status, r.t.audits], [200, []]);
+    assert.match(signed(r.body.url).q.get('response-content-disposition'), /^attachment;/);
+    const csv = await open('draft-doc', OPENABLE['draft-doc'][0], { query: '?part=csv&purpose=bundle' });
+    assert.deepEqual([csv.status, signed(csv.body.url).key], [200, 'd/a.csv']);
+    const sheet = await open('clearance', OPENABLE.clearance[0], { query: '?purpose=bundle' });
+    assert.deepEqual([sheet.body.text, sheet.t.audits], [OPENABLE.clearance[0].csv, []]);
 });
 
 test('link: a portal file that changed says so; a forwarder file is not compared with its staging copy', async () => {

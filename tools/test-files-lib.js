@@ -567,6 +567,23 @@ test('the three sources whose opening is recorded are not opened by the link rou
     for (const s of ['nope', '', null, undefined, 'toString', '__proto__', 'constructor']) assert.equal(F.isLinkSource(s), false, String(s));
 });
 
+test('a QC report can be put in a ZIP of files, and the other two recorded sources cannot', () => {
+    assert.deepEqual(F.BUNDLE_ONLY, ['qc-report']);
+    for (const s of Object.keys(F.SOURCES)) {
+        assert.equal(F.isLinkSource(s, { bundle: true }), !['packing-list', 'transfer'].includes(s), s);
+        assert.equal(F.isLinkSource(s, { bundle: false }), !F.OWN_ROUTE.includes(s), s);
+    }
+    for (const s of ['nope', '__proto__', 'constructor', null]) assert.equal(F.isLinkSource(s, { bundle: true }), false, String(s));
+    const row = { ...ROW['qc-report'], s3_key: 'qc-reports/u/qc.pdf' };
+    assert.deepEqual(F.targetOf('qc-report', row, null, { bundle: true }), { store: 'ours', key: 'qc-reports/u/qc.pdf', name: 'qc.pdf', type: 'application/pdf', etag: null });
+    assert.equal(F.targetOf('qc-report', row, null), null);
+    assert.equal(F.targetOf('qc-report', row, 'csv', { bundle: true }), null);
+    for (const s of ['packing-list', 'transfer']) assert.equal(F.targetOf(s, { ...ROW[s], s3_key: 'k' }, null, { bundle: true }), null, s);
+    // Its key is read to open it, and never for the list.
+    assert.equal(/s3_key/.test(F.listSql('qc-report', '`jportal`')), false);
+    assert.equal(/d\.s3_key/.test(F.oneSql('qc-report', '`jportal`')), true);
+});
+
 test('where each file is kept, and under which name it is served', () => {
     const t = (s, over = {}, part = null) => F.targetOf(s, { ...ROW[s], ...over }, part);
     const ours = (key, name, type) => ({ store: 'ours', key, name, type, etag: null });

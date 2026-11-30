@@ -144,17 +144,19 @@ Lambda sends at most 6,291,456 bytes. `serverless-http` sends JSON as base64, **
 
 Each request logs `[GET /files] { bytes, ms, files, sources, unavailable }` **before** it answers, because a response over the limit fails after our code and leaves nothing to look at. **Watch `bytes`.** On TEST on 2026-11-30 it was 833,790 bytes (62,838 gzipped) for 1,534 files, about 540 bytes each, so the limit is near 8,000 files. TEST gains 150 to 350 files in most months. Past 3 MB, plan another design, such as one request per view.
 
-## `GET /api/v1/files/:source/:id/link[?part=csv][&disposition=inline|attachment]`
+## `GET /api/v1/files/:source/:id/link[?part=csv][&disposition=inline|attachment][&purpose=bundle]`
 
 `{ "url", "filename", "contentType", "expiresAt", "changed" }`, a link for five minutes. A clearance sheet answers `{ "text", "filename", "contentType" }` instead, because it is kept as text.
 
 **Not for `qc-report`, `packing-list` or `transfer`** (`400 BAD_SOURCE`): opening those is recorded, and their own routes do it. A QC report view is audited, and the QC sign-off looks for it. A packing list download is audited. Opening a supplier's file tells the supplier that our team opened it (`POST /file-transfers/:id/open`, admin and standard only; read-only users use `GET /file-transfers/:id`, which records nothing).
 
+`purpose=bundle` is for a ZIP of a record's files ("Download all", below). It is always a download, whatever `disposition` says, and it also gives a **QC report**. That is recorded in the audit log as `qc_report_bulk_downloaded`, with the person's email. It is **not** `qc_report_downloaded`, the row the QC sign-off looks for (an exact match): a report among fifty files in a ZIP has not been looked at, and one press must not unlock every sign-off. The row is written after the file is found and before the link is made. If it cannot be written, there is no link: the route uses `recordAuditStrict`, because `recordAudit` only logs its errors and the link would go out with nothing recorded. Packing lists keep their own route in a ZIP too, because nothing goes by that audit row. Suppliers' files are never given.
+
 The route reads the row through the **same** query as the list plus the id, so a file the list hides is `404 NOT_FOUND`. A portal file's key must also match the pattern of its kind.
 
 | Answer | When |
 |---|---|
-| `400` `BAD_SOURCE`, `BAD_ID`, `BAD_PART`, `BAD_DISPOSITION` | a malformed request, or `part=csv` for a file with no CSV |
+| `400` `BAD_SOURCE`, `BAD_ID`, `BAD_PART`, `BAD_DISPOSITION`, `BAD_PURPOSE` | a malformed request, or `part=csv` for a file with no CSV |
 | `404 NOT_FOUND` | no such file, or one the list does not show |
 | `409` `SCAN_PENDING`, `SCAN_BLOCKED`, `SCAN_REFUSED` | a portal file its virus scan has not cleared (`src/lib/portal-scan.js`) |
 | `410 GONE` | the file is no longer stored |
@@ -167,6 +169,17 @@ Every refusal has `error` and `code`. ShipLine takes a 404 without `error` for a
 `changed: true` means a portal file is not the one that was submitted, and the page says so. It is never set for a forwarder's upload, whose stored ETag is its **staging** copy's.
 
 **What opens in the browser is decided here, never by the uploader.** PDF, JPEG, PNG, GIF, WebP and MP4 are shown, and the link **replaces** the stored type with that type, so a web page uploaded as a PNG is served as a PNG. Anything else, or no type, is downloaded as `application/octet-stream`, whatever its name ends in (`src/lib/qc-file-types.js`). The QC report and packing list routes do send the stored type, so the page asks them to show a file only if its type is one of these.
+
+## Download all (a ZIP of one record's files)
+
+On the Files page, a container, PO, payment, supplier or forwarder has a button that saves what is listed for it, as filtered, in one ZIP (2026-11-30). ShipLine's `fileBundle.ts` decides the layout and `downloadBundle.ts` builds it **in the browser**. A ZIP made on the server would have to be kept somewhere, and the documents bucket is readable by anyone with an address. Our bucket allows browsers to read it (CORS `GET` from any origin).
+
+- **Layout** (the user, 2026-11-30): category, then type. A category with only one type has no type folder. PO papers go by PO number. Outside ShipLine a file has lost its labels, so a guess (`_Unconfirmed match`), an older version (`_Older versions`) and anything not `filed`, such as a clearance sheet that may not have been sent (`_Not confirmed`), each have their own folder.
+- **`Contents.csv`** lists every file, where it is and why, and **everything left out, with the reason**. It has no email addresses, because a ZIP gets passed on.
+- **Left out** (the user, 2026-11-30): files that are only in a portal, meaning uploads we have not accepted and files to or from suppliers. The portal's bucket lets browsers upload but not read. Reading them would need its CORS rule changed (`jportal/serverless.yml`) and a decision about what suppliers are told. Both the page and `Contents.csv` say what was left out.
+- A file that cannot be fetched does not stop the rest. It is named on the page and in `Contents.csv`. One from which nothing arrives for 60 seconds counts as not fetched (`readBytes.ts`).
+- **Sizes:** the page asks first from 500 MB and refuses above 2 GB. Bytes are also counted as they arrive, and too many end the download, because a recorded size can be missing or wrong. Staff customs files have no size (4 MB at most each), nor do clearance sheets.
+- **Lengths:** Windows cannot unpack a path of 260 characters or more, and "Extract All" adds a folder named after the ZIP. So a path in the ZIP has at most 120 characters (`PATH_MAX`) and the ZIP's name at most 50 (`NAME_MAX`), which leaves about 85 for the folder it is unpacked in. A longer name is cut before its extension. `Contents.csv` has the whole name. Windows' own extractor was checked on 2026-11-30: a longest path of 259 unpacks, and 260 fails.
 
 ## Checking it
 
