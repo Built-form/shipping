@@ -25,29 +25,28 @@ const due = (shipmentId, forwarderId, forwarder, reference, eta, ecn = null) => 
 });
 
 /**
- * A pool of one fake connection. `data`: rows (the due rows), contacts
- * (addresses by forwarder id), taken (shipment ids another run already holds:
- * their insert answers a duplicate key), noLedger (the feature's tables are
- * not migrated), noPortal (the portal's schema is not on this server);
- * documents (the containers' balance invoices), payees (payment_extras rows),
- * typed (the name typed on each container), onBoard (suppliers with goods).
+ * A pool of one fake connection. `data`:
+ *   rows        the due rows
+ *   contacts    addresses by forwarder id
+ *   claims      the pace rows by forwarder id: { last_sent_at, recent } (recent
+ *               1 = emailed inside the last two days)
+ *   claimLost   forwarder ids another run takes first (the claim's write answers nothing)
+ *   asked       how many emails about its due containers went before, by forwarder id
+ *   receipts    open Email Receipts rows: [{ id, reminder_count, forwarder_id, shipment_id }]
+ *   documents   the containers' balance invoices; payees (payment_extras rows);
+ *               typed (the name typed on each container); onBoard (suppliers with goods)
+ *   noClaims    the pace table is not migrated; noPortal: the portal's schema is not here
  */
 function fakePool(data = {}) {
     const queries = [];
     let nextId = 100;
     const conn = {
         release() {},
-        async beginTransaction() { queries.push({ sql: 'BEGIN', params: [] }); },
-        async commit() { queries.push({ sql: 'COMMIT', params: [] }); },
-        async rollback() { queries.push({ sql: 'ROLLBACK', params: [] }); },
         async query(sql, params = []) {
             const text = String(sql).replace(/\s+/g, ' ').trim();
             queries.push({ sql: text, params });
             if (/^SELECT c\.shipment_id, c\.forwarder_id/.test(text)) {
                 if (data.noPortal) throw Object.assign(new Error("Table 'jportal.forwarder_uploads' doesn't exist"), { errno: 1146 });
-                if (data.noLedger && /forwarder_invoice_reminder_containers/.test(text)) {
-                    throw Object.assign(new Error("Table 'jfa.forwarder_invoice_reminder_containers' doesn't exist"), { errno: 1146 });
-                }
                 return [data.rows || []];
             }
             // What our team filed themselves, and what says whose it is.
@@ -55,13 +54,24 @@ function fakePool(data = {}) {
             if (/FROM payment_extras/.test(text)) return [data.payees || []];
             if (/FROM shipments WHERE id IN/.test(text)) return [data.typed || []];
             if (/^SELECT o\.shipment_id, o\.supplier AS name/.test(text)) return [data.onBoard || []];
+            if (/^SELECT r\.id, r\.reminder_count, m\.forwarder_id, c\.shipment_id FROM email_receipts/.test(text)) return [data.receipts || []];
             if (/FROM email_templates/.test(text)) return [[]];
             if (/FROM forwarder_contacts/.test(text)) return [((data.contacts || {})[params[0]] || []).map(email => ({ email }))];
-            if (/^INSERT INTO forwarder_invoice_reminders /.test(text)) return [{ insertId: nextId++ }];
-            if (/^INSERT INTO forwarder_invoice_reminder_containers/.test(text)) {
-                if ((data.taken || []).includes(params[1])) throw Object.assign(new Error('Duplicate entry'), { errno: 1062 });
-                return [{ insertId: nextId++ }];
+            if (/^SELECT last_sent_at, .* FROM forwarder_invoice_reminder_claims/.test(text)) {
+                if (data.noClaims) throw Object.assign(new Error("Table 'jfa.forwarder_invoice_reminder_claims' doesn't exist"), { errno: 1146 });
+                const row = (data.claims || {})[params[0]];
+                return [row ? [row] : []];
             }
+            if (/^INSERT INTO forwarder_invoice_reminder_claims/.test(text)) {
+                if ((data.claimLost || []).includes(params[0])) throw Object.assign(new Error('Duplicate entry'), { errno: 1062 });
+                return [{ affectedRows: 1 }];
+            }
+            if (/^UPDATE forwarder_invoice_reminder_claims SET last_sent_at = UTC_TIMESTAMP\(\)/.test(text)) {
+                const row = (data.claims || {})[params[0]];
+                return [{ affectedRows: (data.claimLost || []).includes(params[0]) || (row && Number(row.recent) === 1) ? 0 : 1 }];
+            }
+            if (/^SELECT COUNT\(DISTINCT c\.reminder_id\) AS n/.test(text)) return [[{ n: (data.asked || {})[params[0]] || 0 }]];
+            if (/^INSERT INTO forwarder_invoice_reminders /.test(text)) return [{ insertId: nextId++ }];
             return [{ affectedRows: 1 }];
         },
     };
@@ -82,6 +92,8 @@ function runner(pool, extra = {}) {
 }
 
 const wrote = (pool, re) => pool.queries.filter(q => re.test(q.sql));
+const TWO_DAYS_AGO = { last_sent_at: new Date('2026-11-28T01:30:00Z'), recent: 0 };
+const YESTERDAY = { last_sent_at: new Date('2026-11-29T01:30:00Z'), recent: 1 };
 
 test('windowOf: from today to fourteen days ahead', () => {
     assert.equal(I.DAYS_BEFORE_ETA, 14);
@@ -90,7 +102,12 @@ test('windowOf: from today to fourteen days ahead', () => {
     assert.equal(I.addDays('2028-02-28', 2), '2028-03-01');
 });
 
-test('dueSql: attached forwarders only, ETA in the window, not arrived, no invoice on the portal, not asked before', () => {
+test('the pace: every other day, with room for a run a little earlier than the last', () => {
+    assert.equal(I.REPEAT_DAYS, 2);
+    assert.ok(I.MIN_GAP_HOURS > 24 && I.MIN_GAP_HOURS < 48, 'tomorrow is too soon; the same hour two days on is not');
+});
+
+test('dueSql: attached forwarders only, ETA in the window, not arrived, no invoice on the portal; being asked before does not end it', () => {
     const sql = I.dueSql('`jportal`').replace(/\s+/g, ' ');
     assert.match(sql, /FROM portal_forwarder_containers_v c JOIN forwarders f ON f\.id = c\.forwarder_id AND f\.deleted_at IS NULL/);
     // Never a forwarder that sees the container for a payment only.
@@ -98,11 +115,9 @@ test('dueSql: attached forwarders only, ETA in the window, not arrived, no invoi
     assert.match(sql, /c\.eta IS NOT NULL AND DATE\(c\.eta\) BETWEEN \? AND \?/);
     assert.match(sql, /c\.arrived_on IS NULL/);
     assert.match(sql, /AND NOT EXISTS \(SELECT 1 FROM `jportal`\.forwarder_uploads u WHERE u\.shipment_id = c\.shipment_id AND u\.forwarder_id = c\.forwarder_id AND u\.kind = 'invoice'/);
-    assert.match(sql, /NOT EXISTS \(SELECT 1 FROM forwarder_invoice_reminder_containers x WHERE x\.shipment_id = c\.shipment_id AND x\.forwarder_id = c\.forwarder_id AND x\.held = 0\)/);
-    // On hold, "asked before" is what the hold inbox was sent: the forwarder's one email is not used up.
-    assert.match(I.dueSql('`jportal`', { held: true }), /x\.held = 1\)/);
     assert.equal(sql.split('?').length - 1, 2);
-    assert.doesNotMatch(I.dueSql('`jportal`', { ledger: false }), /forwarder_invoice_reminder_containers/);
+    // A container stays due until its invoice is in: what was sent before is not asked.
+    assert.doesNotMatch(sql, /forwarder_invoice_reminder/);
 });
 
 test('invoiceSentSql: an invoice that arrived and was not sent back; one taken back or rejected does not count', () => {
@@ -123,13 +138,16 @@ test('groupByForwarder: one group per forwarder, its containers by ETA', () => {
     assert.deepEqual([groups[1].forwarderId, groups[1].forwarderName], [7, 'Haulier Ltd']);
 });
 
-test('reminderBlockHtml: one container links to its page, several to the list', () => {
+test('reminderBlockHtml: one container links to its page, several to the list; a later email says which reminder it is', () => {
     const base = { portalBase: 'https://portal.example.com', registerUrl: 'https://portal.example.com/register' };
     const one = I.reminderBlockHtml({ ...base, containers: [{ shipmentId: 11, reference: '33<9>', ecn: 'CSQU3054383', vessel: 'EVER A', eta: '2026-12-05' }] });
     assert.match(one, /33&lt;9&gt;/);
     assert.match(one, /CSQU3054383 · EVER A · ETA \/ 预计到港 2026-12-05/);
     assert.equal(one.split('href="https://portal.example.com/freight-containers/11"').length - 1, 3, 'the line, the button and the address to copy');
-    const two = I.reminderBlockHtml({ ...base, containers: [{ shipmentId: 11, reference: '339' }, { shipmentId: 12, reference: '340' }] });
+    assert.doesNotMatch(one, /Reminder #/);
+    assert.match(one, /sent every other working day until we have your invoice/);
+    const two = I.reminderBlockHtml({ ...base, reminderNumber: 3, containers: [{ shipmentId: 11, reference: '339' }, { shipmentId: 12, reference: '340' }] });
+    assert.match(two, /Reminder #3 · 第 3 次提醒/);
     assert.match(two, /href="https:\/\/portal\.example\.com\/freight-containers\/11"/);
     assert.match(two, /href="https:\/\/portal\.example\.com\/freight-containers\/12"/);
     assert.match(two, /href="https:\/\/portal\.example\.com\/freight-containers"/);
@@ -142,7 +160,7 @@ test('sweep: nothing at a weekend, and nothing without the portal address', asyn
     assert.equal(pool.queries.length, 0);
 });
 
-test('sweep: one email per forwarder covers its due containers, claimed first and logged on Email Receipts', async () => {
+test('sweep: a first email per forwarder covers its due containers, claimed first and logged as a new Email Receipts row', async () => {
     const pool = fakePool({
         rows: [due(11, 4, 'DCG', '339', '2026-12-05'), due(12, 4, 'DCG', '340', '2026-12-10'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01')],
         contacts: { 4: ['Mei@dcg.example', 'mei@dcg.example', 'bo@dcg.example'], 7: ['h@haulier.example'] },
@@ -156,50 +174,114 @@ test('sweep: one email per forwarder covers its due containers, claimed first an
     assert.equal(sent[0].subject, 'Invoice needed – container 339, 340 / 请上传发票');
     assert.match(sent[0].html, /freight-containers\/11/);
     assert.match(sent[0].html, /freight-containers\/12/);
-    assert.doesNotMatch(sent[0].html, /freight-containers\/13/);
+    assert.doesNotMatch(sent[0].html, /freight-containers\/13|Reminder #/);
     assert.equal(sent[1].subject, 'Invoice needed – container 341 / 请上传发票');
     // The window is bound, not the server's day.
     assert.deepEqual(wrote(pool, /^SELECT c\.shipment_id, c\.forwarder_id/)[0].params, ['2026-11-30', '2026-12-14']);
-    // Stale claims go before anyone is read.
-    assert.match(pool.queries[0].sql, /^DELETE c FROM forwarder_invoice_reminder_containers c JOIN forwarder_invoice_reminders m/);
-    assert.match(pool.queries[1].sql, /^DELETE m FROM forwarder_invoice_reminders m WHERE m\.sent_at IS NULL AND m\.claimed_at < UTC_TIMESTAMP\(\) - INTERVAL 30 MINUTE/);
-    // Each container is claimed (and committed) before its email goes; the recipients are pre-approved.
-    assert.equal(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/).length, 3);
-    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/)[0].params, [100, 11, 4, 0, '339', '2026-12-05']);
-    assert.equal(wrote(pool, /^COMMIT$/).length, 2);
+    // The forwarder is claimed before its email goes; the recipients are pre-approved.
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_claims/).map(q => q.params), [[4, 0], [7, 0]]);
     assert.deepEqual(approved[0].emails, ['mei@dcg.example', 'bo@dcg.example']);
-    // One receipt each: a portal email with no action_url, so the 48 hour sweep never repeats it.
+    // The email's row, with every container it asked about.
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminders /)[0].params.slice(0, 5), [4, 'DCG', 0, '["mei@dcg.example","bo@dcg.example"]', null]);
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/).map(q => q.params), [
+        [100, 11, 4, 0, '339', '2026-12-05'], [100, 12, 4, 0, '340', '2026-12-10'], [101, 13, 7, 0, '341', '2026-12-01'],
+    ]);
+    assert.equal(wrote(pool, /^UPDATE forwarder_invoice_reminder_claims SET send_count = send_count \+ 1/).length, 2);
+    // One receipt each: a portal email with no action_url, so the 48 hour sweep leaves it to this one.
     const receipts = wrote(pool, /^INSERT INTO email_receipts/);
     assert.equal(receipts.length, 2);
     assert.deepEqual(receipts[0].params.slice(1, 4), ['forwarder_invoice_reminder', 'forwarder_invoice_reminders', 100]);
     assert.deepEqual(receipts[0].params.slice(6), ['portal', null]);
-    assert.match(wrote(pool, /^UPDATE forwarder_invoice_reminders SET sent_at = UTC_TIMESTAMP\(\), sent_to/)[0].params[0], /mei@dcg\.example/);
 });
 
-test('sweep: a forwarder with no contact is skipped; a container another run holds is left to it', async () => {
+test('sweep: two days on, the forwarder is emailed again about what it still owes, as a reminder under the same receipt', async () => {
     const pool = fakePool({
-        rows: [due(11, 4, 'DCG', '339', '2026-12-05'), due(12, 4, 'DCG', '340', '2026-12-10'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01'), due(14, 9, 'Broker', '342', '2026-12-02')],
-        contacts: { 4: ['mei@dcg.example'], 9: ['b@broker.example'] },
-        taken: [11, 14],
+        // 339 has its invoice now and is no longer due; 340 is still owed, and 342 became due since.
+        rows: [due(12, 4, 'DCG', '340', '2026-12-10'), due(14, 4, 'DCG', '342', '2026-12-14')],
+        contacts: { 4: ['mei@dcg.example'] },
+        claims: { 4: TWO_DAYS_AGO },
+        asked: { 4: 2 },
+        receipts: [{ id: 900, reminder_count: 1, forwarder_id: 4, shipment_id: 11 }, { id: 900, reminder_count: 1, forwarder_id: 4, shipment_id: 12 }],
     });
     const { sent, run } = runner(pool);
     const summary = await run();
-    assert.deepEqual(summary.skipped, { filedByUs: 0, noContacts: 1, alreadyAsked: 1 });
     assert.equal(summary.sent, 1);
-    // DCG is asked about the one container this run holds; the broker's only one was taken.
-    assert.equal(sent[0].subject, 'Invoice needed – container 340 / 请上传发票');
+    assert.equal(sent[0].subject, 'Invoice needed – container 340, 342 / 请上传发票');
+    assert.match(sent[0].html, /Reminder #2 · 第 2 次提醒/);
     assert.doesNotMatch(sent[0].html, /freight-containers\/11/);
-    assert.equal(wrote(pool, /^ROLLBACK$/).length, 1);
+    // Claimed by moving its last email forward, under the gap.
+    assert.equal(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_claims/).length, 0);
+    assert.match(wrote(pool, /^UPDATE forwarder_invoice_reminder_claims SET last_sent_at = UTC_TIMESTAMP\(\)/)[0].sql, /last_sent_at <= UTC_TIMESTAMP\(\) - INTERVAL 44 HOUR/);
+    // The receipt still has a container that is due (340): it stays open, and this email is a reminder under it.
+    assert.equal(wrote(pool, /^UPDATE email_receipts SET confirmed_at/).length, 0);
+    assert.equal(wrote(pool, /^INSERT INTO email_receipts/).length, 0);
+    const reminder = wrote(pool, /^INSERT INTO email_receipt_reminders/)[0];
+    assert.deepEqual(reminder.params.slice(0, 2), [900, 2]);
+    assert.equal(reminder.params[6], null); // automatic
+    // Both containers are on this email's own row.
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/).map(q => q.params[1]), [12, 14]);
 });
 
-test('sweep: a failed send gives the containers back; a configuration problem stops the run', async () => {
+test('sweep: a forwarder emailed yesterday waits for its turn; one another run took is left to it', async () => {
+    const pool = fakePool({
+        rows: [due(11, 4, 'DCG', '339', '2026-12-05'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01'), due(14, 9, 'Broker', '342', '2026-12-02')],
+        contacts: { 4: ['mei@dcg.example'], 7: ['h@haulier.example'], 9: ['b@broker.example'] },
+        claims: { 4: YESTERDAY },
+        claimLost: [7],
+    });
+    const { sent, run } = runner(pool);
+    const summary = await run();
+    assert.deepEqual(summary.skipped, { filedByUs: 0, noContacts: 0, emailedRecently: 2 });
+    assert.equal(summary.sent, 1);
+    assert.deepEqual(sent[0].to, ['b@broker.example']);
+    assert.equal(wrote(pool, /^INSERT INTO forwarder_invoice_reminders /).length, 1);
+});
+
+test('sweep: once nothing a receipt asked about is due, it is closed, and the next email starts a new one', async () => {
+    const pool = fakePool({
+        rows: [due(14, 4, 'DCG', '342', '2026-12-14')],
+        contacts: { 4: ['mei@dcg.example'] },
+        claims: { 4: TWO_DAYS_AGO },
+        receipts: [
+            { id: 900, reminder_count: 3, forwarder_id: 4, shipment_id: 11 }, { id: 900, reminder_count: 3, forwarder_id: 4, shipment_id: 12 },
+            { id: 901, reminder_count: 0, forwarder_id: 7, shipment_id: 13 }, // a forwarder with nothing due any more
+        ],
+    });
+    const { sent, run } = runner(pool);
+    await run();
+    assert.deepEqual(wrote(pool, /^UPDATE email_receipts SET confirmed_at = NOW\(\)/)[0].params, [[900, 901]]);
+    assert.equal(sent.length, 1);
+    assert.doesNotMatch(sent[0].html, /Reminder #/);
+    assert.equal(wrote(pool, /^INSERT INTO email_receipt_reminders/).length, 0);
+    assert.equal(wrote(pool, /^INSERT INTO email_receipts/).length, 1);
+
+    // With nothing due at all, the receipts are still closed, and nobody is emailed.
+    const none = fakePool({ rows: [], receipts: [{ id: 902, reminder_count: 1, forwarder_id: 4, shipment_id: 11 }] });
+    const out = runner(none);
+    await out.run();
+    assert.deepEqual(wrote(none, /^UPDATE email_receipts SET confirmed_at = NOW\(\)/)[0].params, [[902]]);
+    assert.equal(out.sent.length, 0);
+});
+
+test('sweep: a forwarder with no contact is skipped', async () => {
+    const pool = fakePool({ rows: [due(11, 4, 'DCG', '339', '2026-12-05'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01')], contacts: { 4: ['mei@dcg.example'] } });
+    const { sent, run } = runner(pool);
+    const summary = await run();
+    assert.deepEqual(summary.skipped, { filedByUs: 0, noContacts: 1, emailedRecently: 0 });
+    assert.equal(sent.length, 1);
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_claims/).map(q => q.params[0]), [4]);
+});
+
+test('sweep: a failed send gives the forwarder back; a configuration problem stops the run', async () => {
     const rows = [due(11, 4, 'DCG', '339', '2026-12-05'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01')];
     const contacts = { 4: ['mei@dcg.example'], 7: ['h@haulier.example'] };
-    const pool = fakePool({ rows, contacts });
+    const pool = fakePool({ rows, contacts, claims: { 7: TWO_DAYS_AGO } });
     const summary = await runner(pool, { sendEmail: async () => ({ ok: false, reason: 'ses_error', status: 500 }) }).run();
     assert.deepEqual([summary.sent, summary.failed], [0, 2]);
-    assert.equal(wrote(pool, /^DELETE FROM forwarder_invoice_reminders WHERE id = \? AND sent_at IS NULL/).length, 2);
-    assert.equal(wrote(pool, /^INSERT INTO email_receipts/).length, 0);
+    // A first claim is removed; a later one is put back to when its last email went.
+    assert.deepEqual(wrote(pool, /^DELETE FROM forwarder_invoice_reminder_claims WHERE forwarder_id = \? AND held = \? AND send_count = 0/)[0].params, [4, 0]);
+    assert.deepEqual(wrote(pool, /^UPDATE forwarder_invoice_reminder_claims SET last_sent_at = \? WHERE/)[0].params, [TWO_DAYS_AGO.last_sent_at, 7, 0]);
+    assert.equal(wrote(pool, /^INSERT INTO (email_receipts|forwarder_invoice_reminders) /).length, 0);
 
     const stopped = fakePool({ rows, contacts });
     const second = await runner(stopped, { sendEmail: async () => ({ ok: false, reason: 'ses_not_configured' }) }).run();
@@ -212,17 +294,24 @@ test('sweep: a failed send gives the containers back; a configuration problem st
     assert.deepEqual([out.sent, out.failed, third.sent.length], [0, 2, 0]);
 });
 
-test('sweep: a dry run sends and writes nothing, and works before the migration', async () => {
-    const pool = fakePool({ rows: [due(11, 4, 'DCG', '339', '2026-12-05', 'CSQU3054383')], contacts: { 4: ['mei@dcg.example'] }, noLedger: true });
+test('sweep: a dry run sends and writes nothing, says whose turn it is not, and works before the migration', async () => {
+    const rows = [due(11, 4, 'DCG', '339', '2026-12-05', 'CSQU3054383'), due(13, 7, 'Haulier Ltd', '341', '2026-12-01')];
+    const contacts = { 4: ['mei@dcg.example'], 7: ['h@haulier.example'] };
+    const pool = fakePool({ rows, contacts, claims: { 7: YESTERDAY }, asked: { 4: 1 } });
     const { sent, approved, run } = runner(pool, { dryRun: true });
     const summary = await run();
-    assert.equal(summary.notMigrated, true);
+    assert.equal(summary.skipped.emailedRecently, 1);
     assert.deepEqual(summary.emails, [{
-        forwarder: 'DCG', forwarderId: 4, to: ['mei@dcg.example'], subject: 'Invoice needed – container 339 / 请上传发票',
+        forwarder: 'DCG', forwarderId: 4, to: ['mei@dcg.example'], subject: 'Invoice needed – container 339 / 请上传发票', emailNumber: 2,
         containers: [{ shipmentId: 11, reference: '339', ecn: 'CSQU3054383', eta: '2026-12-05' }],
     }]);
     assert.equal(sent.length + approved.length, 0);
-    assert.equal(wrote(pool, /^(INSERT|UPDATE|DELETE|BEGIN)/).length, 0);
+    assert.equal(wrote(pool, /^(INSERT|UPDATE|DELETE)/).length, 0);
+
+    const before = fakePool({ rows, contacts, noClaims: true });
+    const early = await runner(before, { dryRun: true }).run();
+    assert.equal(early.notMigrated, true);
+    assert.equal(early.emails.length, 2);
 });
 
 test('sameCompany / invoiceHeld: an invoice our team filed under one of the forwarder\'s names is held; a supplier keeps its own paper', () => {
@@ -244,10 +333,12 @@ test('sameCompany / invoiceHeld: an invoice our team filed under one of the forw
     assert.equal(held([]), false);
 });
 
-test('sweep: a forwarder whose invoice our team filed on the container is not asked for it', async () => {
+test('sweep: once our team file a forwarder\'s invoice on a container, that forwarder is no longer asked for it', async () => {
     const pool = fakePool({
         rows: [due(11, 4, 'DCG', '339', '2026-12-05'), due(12, 4, 'DCG', '340', '2026-12-10'), due(11, 7, 'Quality Freight', '339', '2026-12-05'), due(13, 9, 'Broker', '341', '2026-12-08')],
         contacts: { 4: ['mei@dcg.example'], 7: ['k@quality.example'], 9: ['b@broker.example'] },
+        // All three were emailed two days ago: it is their turn again.
+        claims: { 4: TWO_DAYS_AGO, 7: TWO_DAYS_AGO, 9: TWO_DAYS_AGO },
         documents: [
             { shipment_id: 11, supplier_name: 'DCG', forwarder_id: null },             // DCG's, filed by hand on 339
             { shipment_id: 12, supplier_name: 'Suzhou Sunmed', forwarder_id: null },   // a supplier's, on 340
@@ -255,6 +346,7 @@ test('sweep: a forwarder whose invoice our team filed on the container is not as
         ],
         payees: [{ shipment_id: 13, forwarder_id: 9, supplier_name: 'Customs Agents Ltd' }],
         onBoard: [{ shipment_id: 12, name: 'Suzhou Sunmed Co., Ltd' }],
+        receipts: [{ id: 950, reminder_count: 0, forwarder_id: 9, shipment_id: 13 }],
     });
     const { sent, run } = runner(pool);
     const summary = await run();
@@ -264,11 +356,12 @@ test('sweep: a forwarder whose invoice our team filed on the container is not as
     assert.equal(sent[0].subject, 'Invoice needed – container 340 / 请上传发票');
     assert.deepEqual(sent[1].to, ['k@quality.example']);
     assert.equal(sent[1].subject, 'Invoice needed – container 339 / 请上传发票');
-    // Nothing is claimed for an invoice we hold.
-    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/).map(q => q.params[1]), [12, 11]);
+    // The broker is not claimed or emailed, and its Email Receipts row is closed: we hold what it asked for.
+    assert.deepEqual(wrote(pool, /^UPDATE forwarder_invoice_reminder_claims SET last_sent_at = UTC_TIMESTAMP\(\)/).map(q => q.params[0]), [4, 7]);
+    assert.deepEqual(wrote(pool, /^UPDATE email_receipts SET confirmed_at = NOW\(\)/)[0].params, [[950]]);
 });
 
-test('sweep on hold: the email goes to the hold inbox only, names who it was for, and leaves the forwarder its one email', async () => {
+test('sweep on hold: the email goes to the hold inbox only, names who it was for, and is paced apart from real sends', async () => {
     const pool = fakePool({
         rows: [due(11, 4, 'DCG', '339', '2026-12-05')],
         contacts: { 4: ['mei@dcg.example', 'bo@dcg.example'] },
@@ -283,13 +376,13 @@ test('sweep on hold: the email goes to the hold inbox only, names who it was for
     assert.match(sent[0].html, /would have gone to: mei@dcg\.example, bo@dcg\.example/);
     // Nobody of the forwarder's is pre-approved on the portal, and nothing is put on Email Receipts.
     assert.equal(approved.length, 0);
-    assert.equal(wrote(pool, /^INSERT INTO email_receipts/).length, 0);
-    // Recorded apart: read and claimed as held, with who it was for.
-    assert.match(wrote(pool, /^SELECT c\.shipment_id, c\.forwarder_id/)[0].sql, /x\.held = 1\)/);
-    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminders /)[0].params, [4, 'DCG', 1]);
+    assert.equal(wrote(pool, /^INSERT INTO (email_receipts|email_receipt_reminders)/).length, 0);
+    // Paced and recorded as held, with who it was for: a real send has its own pace.
+    assert.deepEqual(wrote(pool, /^SELECT last_sent_at, .* FROM forwarder_invoice_reminder_claims/)[0].params, [4, 1]);
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_claims/)[0].params, [4, 1]);
+    assert.deepEqual(wrote(pool, /^SELECT COUNT\(DISTINCT c\.reminder_id\) AS n/)[0].params.slice(0, 2), [4, 1]);
+    assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminders /)[0].params.slice(0, 5), [4, 'DCG', 1, '["dev@inbox.example"]', '["mei@dcg.example","bo@dcg.example"]']);
     assert.deepEqual(wrote(pool, /^INSERT INTO forwarder_invoice_reminder_containers/)[0].params, [100, 11, 4, 1, '339', '2026-12-05']);
-    const recorded = wrote(pool, /^UPDATE forwarder_invoice_reminders SET sent_at = UTC_TIMESTAMP\(\), sent_to/)[0].params;
-    assert.deepEqual(recorded.slice(0, 2), ['["dev@inbox.example"]', '["mei@dcg.example","bo@dcg.example"]']);
 
     // A dry run on hold says both.
     const dry = fakePool({ rows: [due(11, 4, 'DCG', '339', '2026-12-05')], contacts: { 4: ['mei@dcg.example'] } });

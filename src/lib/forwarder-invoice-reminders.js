@@ -18,9 +18,16 @@
 //     back, and not sent back by our team (one waiting for our team counts);
 //   - our team have not filed that forwarder's invoice on the container
 //     themselves (invoiceHeld: the INVOICES tab's own rule for "this upload is
-//     the forwarder's"), read by the sweep;
-//   - that forwarder was not asked for it before (the sweep's ledger): the
-//     email goes once per container and forwarder.
+//     the forwarder's"), read by the sweep.
+//
+// REPEATED EVERY OTHER DAY (the user, 2026-12-01): while a forwarder has a
+// container that is due, it is emailed again every REPEAT_DAYS days, one email
+// covering everything of theirs that is due that day. It stops, per container,
+// the moment one of the conditions above no longer holds: the invoice is on
+// the portal, our team filed it, the container arrived, or its ETA passed.
+// The pace is per FORWARDER (the sweep's claim, MIN_GAP_HOURS), not per
+// container, so a forwarder with containers that became due on different days
+// still gets one email every other day, not one a day.
 //
 // ON HOLD (the user, 2026-11-30, "until further notice"): every email goes to
 // HOLD_INBOX instead of the forwarder's contacts. Set HOLD_INBOX to null to
@@ -39,14 +46,22 @@ const DAYS_BEFORE_ETA = 14;
  * further notice"). null = no hold: forwarders are emailed.
  *
  * A held copy names who it would have gone to, pre-approves nobody on the
- * portal, is kept off the Email Receipts page, and does not use up the
- * forwarder's one email: once the hold is lifted, each forwarder is asked
- * about whatever is still due then.
+ * portal, is kept off the Email Receipts page, and is paced apart from real
+ * sends: once the hold is lifted, each forwarder is asked on the next run
+ * about whatever is still due then, as a first email.
  */
 const HOLD_INBOX = 'dev@built-form.co.uk';
 
-/** A claim (a row with no sent_at) older than this never became an email: the next run removes it. */
-const STALE_CLAIM_MINUTES = 30;
+/** A forwarder that still owes an invoice is emailed again every this many days. */
+const REPEAT_DAYS = 2;
+
+/**
+ * At most one email per forwarder in this many hours: REPEAT_DAYS days, less a
+ * few hours so that a run a little earlier in the day than the last one still
+ * counts as two days later. The sweep runs on working days only, so Monday,
+ * Wednesday, Friday, then Monday; or Tuesday, Thursday, then Monday.
+ */
+const MIN_GAP_HOURS = REPEAT_DAYS * 24 - 4;
 
 // The view's rows that make a container a forwarder's in full (never 'payment').
 const FULL_SOURCES = ['booking', 'container', 'duty'];
@@ -76,12 +91,11 @@ const invoiceSentSql = (jp, shipment, forwarder) => `EXISTS (SELECT 1 FROM ${jp}
 
 /**
  * The containers due, one row per container and forwarder. Two `?`: the first
- * and last ETA of the window (windowOf). `ledger: false` leaves out "not asked
- * before", for a dry run on a server whose tables are not migrated yet.
- * `held`: a run on hold asks "was the hold inbox sent this before", a real run
- * "was the forwarder": neither uses up the other's one email.
+ * and last ETA of the window (windowOf). Whether the forwarder was asked
+ * before is not part of it: a container stays due, and is asked about again,
+ * until its invoice is in.
  */
-function dueSql(jp, { ledger = true, held = false } = {}) {
+function dueSql(jp) {
     return `SELECT c.shipment_id, c.forwarder_id, f.name AS forwarder_name, c.reference, c.mode, c.ecn, c.vessel_name,
                    DATE_FORMAT(c.eta, '%Y-%m-%d') AS eta, c.does_freight, c.does_delivery, c.does_customs
               FROM portal_forwarder_containers_v c
@@ -90,26 +104,16 @@ function dueSql(jp, { ledger = true, held = false } = {}) {
                AND c.eta IS NOT NULL AND DATE(c.eta) BETWEEN ? AND ?
                AND c.arrived_on IS NULL
                AND NOT ${invoiceSentSql(jp, 'c.shipment_id', 'c.forwarder_id')}
-               ${ledger ? `AND NOT EXISTS (SELECT 1 FROM ${LEDGER} x WHERE x.shipment_id = c.shipment_id AND x.forwarder_id = c.forwarder_id AND x.held = ${held ? 1 : 0})` : ''}
              ORDER BY c.forwarder_id ASC, c.eta ASC, c.shipment_id ASC`;
 }
 
-const STALE = `m.sent_at IS NULL AND m.claimed_at < UTC_TIMESTAMP() - INTERVAL ${STALE_CLAIM_MINUTES} MINUTE`;
-
 /**
- * Removes the claims that never became an email (a run that stopped between
- * taking the containers and sending), so those containers are asked about
- * again. Two statements, the containers first.
- */
-const releaseStaleSql = () => [
-    `DELETE c FROM ${LEDGER} c JOIN forwarder_invoice_reminders m ON m.id = c.reminder_id WHERE ${STALE}`,
-    `DELETE m FROM forwarder_invoice_reminders m WHERE ${STALE}`,
-];
-
-/**
- * Marks an email confirmed on the Email Receipts page once that forwarder has
- * an invoice on the portal for EVERY container the email asked about. One of
- * the steps of syncPortalReceipts (src/lib/email-receipt.js).
+ * Marks a row of the Email Receipts page confirmed once that forwarder has an
+ * invoice on the portal for EVERY container its first email asked about. One
+ * of the steps of syncPortalReceipts (src/lib/email-receipt.js), so the page
+ * is right between sweeps. The sweep itself also closes a row none of whose
+ * containers is due any more (our team filed the invoice, the container
+ * arrived, its ETA passed): that needs what only the sweep reads.
  */
 const confirmReceiptsSql = jp => `
     UPDATE email_receipts r
@@ -210,9 +214,12 @@ const containersUrl = base => `${String(base || '').replace(/\/+$/, '')}/freight
  * The fixed block under the template body: each container with its number,
  * vessel and ETA and a link to its page; then the button (the container's page
  * for one, the list for several), how to upload and how to get an account.
- * English and Chinese, as the portal is.
+ * English and Chinese, as the portal is. `reminderNumber` is how many emails
+ * about any of these containers went to this forwarder before this one (0 =
+ * the first).
  */
-function reminderBlockHtml({ containers, portalBase, registerUrl }) {
+function reminderBlockHtml({ containers, portalBase, registerUrl, reminderNumber = 0 }) {
+    const n = Number(reminderNumber) > 0 ? Math.floor(Number(reminderNumber)) : 0;
     const list = containers || [];
     const target = list.length === 1 ? containerUrl(portalBase, list[0].shipmentId) : containersUrl(portalBase);
     const reg = escapeHtml(registerUrl || '');
@@ -225,6 +232,7 @@ function reminderBlockHtml({ containers, portalBase, registerUrl }) {
     });
     return [
         `<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:18px 0;"><tr><td style="padding:16px 18px 6px;border:1px solid ${BORDER};border-radius:8px;background:${CODE_BG};">`,
+        n ? `<p style="margin:0 0 8px;font-family:${FONT};font-size:12px;line-height:1.5;color:${MUTED};">Reminder #${n} · 第 ${n} 次提醒</p>` : '',
         `<p style="margin:0 0 10px;font-family:${FONT};font-size:15px;line-height:1.6;color:${INK};"><strong>Invoice needed</strong> / <strong>请上传发票</strong></p>`,
         `<ul style="margin:0 0 14px;padding-left:20px;font-family:${FONT};font-size:14px;line-height:1.5;color:${INK};">${items.join('')}</ul>`,
         button(target, 'Go to the supplier portal / 前往供应商门户'),
@@ -232,6 +240,7 @@ function reminderBlockHtml({ containers, portalBase, registerUrl }) {
         small('Sign in, open the container and upload your invoice (PDF, PNG or JPEG). If you have already sent it on the portal since this email was prepared, there is nothing more to do.'),
         small('登录后打开集装箱页面，上传贵司发票（PDF、PNG 或 JPEG）。如您已在门户上传，则无需再操作。'),
         regLink ? small(`No account yet? Register at ${regLink} with the email address this message was sent to. No approval is needed. / 尚无账号？请使用接收本邮件的邮箱地址在 ${regLink} 注册，无需审核。`) : '',
+        `<p style="margin:0 0 10px;font-family:${FONT};font-size:12px;line-height:1.5;color:${MUTED};">This reminder is sent every other working day until we have your invoice. / 在收到贵司发票之前，我们将每隔一个工作日发送一次此提醒。</p>`,
         '</td></tr></table>',
     ].join('');
 }
@@ -247,8 +256,8 @@ function heldNoteHtml(addresses) {
 }
 
 module.exports = {
-    DAYS_BEFORE_ETA, STALE_CLAIM_MINUTES, FULL_SOURCES, HOLD_INBOX,
-    addDays, windowOf, invoiceSentSql, dueSql, releaseStaleSql, confirmReceiptsSql,
+    DAYS_BEFORE_ETA, REPEAT_DAYS, MIN_GAP_HOURS, FULL_SOURCES, HOLD_INBOX,
+    addDays, windowOf, invoiceSentSql, dueSql, confirmReceiptsSql,
     sameCompany, invoiceHeld,
     groupByForwarder, containersUrl, reminderBlockHtml, heldNoteHtml,
     isWeekend, fill,

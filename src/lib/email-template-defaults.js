@@ -743,9 +743,10 @@ DEFAULT_EMAIL_TEMPLATES.push(READY_DATE_REMINDER_TEMPLATE);
 // "Your invoice is needed" (src/services/forwarder-invoice-reminders.js,
 // docs/forwarder-invoice-reminders.md; seeded by
 // 2026-11-30_21_seed_forwarder_invoice_reminder_template.js). Sent by the
-// system, not from a send dialog: two weeks before a container's ETA, once, to
-// each forwarder attached to it that has not sent its invoice on the portal;
-// one email per forwarder covers every container that became due. Category
+// system, not from a send dialog: from two weeks before a container's ETA,
+// every other working day, to each forwarder attached to it whose invoice we
+// do not have (2026-12-01_11 rewords the stored description, which said
+// "once"); one email per forwarder covers every container still due. Category
 // 'Supplier portal' (the automatic emails), not 'Freight', so ShipLine's
 // Freight email dialog does not offer it. The sender appends a fixed block
 // under this body: each container with its ETA and a link to its page, then
@@ -756,7 +757,7 @@ const FORWARDER_INVOICE_REMINDER_TEMPLATE = {
     key: FORWARDER_INVOICE_REMINDER_TEMPLATE_KEY,
     name: 'Forwarder invoice reminder',
     category: 'Supplier portal',
-    description: 'Sent automatically to a forwarder two weeks before a container’s ETA, once, when it has not uploaded its invoice for that container on the supplier portal. One email per forwarder covers every container that became due. The containers, each with its ETA and a link to its page, and a button to the supplier portal are appended automatically. Tokens: {forwarder} {containers} {count}.',
+    description: 'Sent automatically to a forwarder from two weeks before a container’s ETA, and again every other working day, while we do not have its invoice for that container: it stops once the forwarder uploads the invoice on the supplier portal, or our team file it on the container. One email per forwarder covers every container it still owes an invoice for. The containers, each with its ETA and a link to its page, and a button to the supplier portal are appended automatically. Tokens: {forwarder} {containers} {count}.',
     subject: 'Invoice needed – container {containers} / 请上传发票',
     bodyHtml: [
         FREIGHT_GREETING,

@@ -6,16 +6,17 @@ const { HOLD_INBOX } = require('../lib/forwarder-invoice-reminders');
 
 // ── Forwarder invoice reminder sweep ────────────────────────────────────────
 // Scheduled on working days (serverless.yml: sendForwarderInvoiceReminders).
-// Two weeks before a container's ETA, each forwarder attached to it that has
-// not sent its invoice on the supplier portal is emailed a link to the
-// container's page: once per container and forwarder, one email per forwarder
+// From two weeks before a container's ETA, each forwarder attached to it whose
+// invoice we do not have (not on the supplier portal, and not filed by our
+// team) is emailed a link to the container's page, and again every other day
+// until it is in: one email per forwarder
 // (docs/forwarder-invoice-reminders.md, src/services/forwarder-invoice-reminders.js).
 //
 // ON HOLD until further notice (2026-11-30): every email goes to HOLD_INBOX
 // (src/lib/forwarder-invoice-reminders.js) instead of the forwarder.
 //
-// A container is claimed before its email goes, so an extra run sends nothing
-// twice. Optional event payload:
+// A forwarder is emailed at most once in two days (claimed before its email
+// goes), so an extra run sends nothing twice. Optional event payload:
 //   { dryRun: true }  report who would be emailed about what; send and write nothing
 //   { force: true }   run at a weekend too
 //   { today: 'YYYY-MM-DD' }  the day to run as (default: today, Europe/London)

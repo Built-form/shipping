@@ -868,14 +868,15 @@ functions:
           enabled: ${self:custom.schedulesEnabled.${sls:stage}, false}
 
   # ── Forwarder invoice reminders ──
-  # Two weeks before a container's ETA, emails each forwarder attached to it
-  # that has not sent its invoice on the supplier portal a link to the
-  # container's page: once per container and forwarder, one email per forwarder
-  # per run (docs/forwarder-invoice-reminders.md). Monday to Friday at 01:30
-  # UTC (09:30 in China), never at a weekend; the code refuses a weekend too,
-  # and a container that became due on a Saturday is asked about on the Monday.
-  # Containers are claimed before the email goes, so a manual invoke cannot
-  # double up. Needs SUPPLIER_PORTAL_URL for the link.
+  # From two weeks before a container's ETA, emails each forwarder attached to
+  # it whose invoice we do not have (not on the supplier portal, not filed by
+  # our team) a link to the container's page, and again every other day until
+  # it is in: one email per forwarder (docs/forwarder-invoice-reminders.md).
+  # The schedule ticks Monday to Friday at 01:30 UTC (09:30 in China), never at
+  # a weekend (the code refuses one too); the code holds each forwarder to one
+  # email in two days, so the tick stays daily. A forwarder is claimed before
+  # its email goes, so a manual invoke cannot double up. Needs
+  # SUPPLIER_PORTAL_URL for the link.
   # ON HOLD until further notice (2026-11-30): every email goes to the hold
   # inbox, not to the forwarder (HOLD_INBOX in
   # src/lib/forwarder-invoice-reminders.js; set it to null to lift the hold).
