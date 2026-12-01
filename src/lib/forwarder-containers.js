@@ -1,6 +1,7 @@
 'use strict';
 
 const { supplierKey } = require('./payment-documents');
+const { customsAsks } = require('./customs-steps');
 
 // A forwarder's container page on the supplier portal
 // (docs/forwarder-containers.md). Pure rules; the routes are in
@@ -355,7 +356,7 @@ function noticeState(row, { shipmentId, forwarderId }) {
  * carries only the UK leg, or only customs, is never asked for the number, the
  * loading date, the loading photos or the bill of lading.
  */
-function containerAsks(held, dutiesHeld = ['freight']) {
+function containerAsks(held, dutiesHeld = ['freight'], customs = null) {
     const h = held || {};
     const mine = dutiesHeld || [];
     if (!mine.length) return [];
@@ -369,7 +370,9 @@ function containerAsks(held, dutiesHeld = ['freight']) {
     asks.push('invoice');
     if (mine.includes('freight')) asks.push('photos', 'billOfLading');
     // The draft first, for us to check, when they send one (some never do); then the entry itself.
-    if (mine.includes('customs')) asks.push('customsDraft', 'customsEntry');
+    // `customs` (customsSteps, when the caller read that company's customs files): only what the
+    // entry's two steps still wait for from them, and nothing once the entry is approved.
+    if (mine.includes('customs')) asks.push(...customsAsks(customs));
     return asks;
 }
 

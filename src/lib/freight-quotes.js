@@ -775,9 +775,61 @@ const CONTAINER_ASK_LABELS = Object.freeze({
     invoice: 'Your invoice / 贵司发票',
     photos: 'Photos of the loading / 装柜照片',
     billOfLading: 'Bill of lading / 提单',
-    customsDraft: 'Draft customs entry, for us to check, if you send one / 报关单草稿（如有，供我方核对）',
-    customsEntry: 'Customs entry, with its MRN / 报关单及其MRN号',
+    customsDraft: 'Draft customs entry, for us to check before you lodge it, if you send one / 报关单草稿（如有，请在申报前交我方核对）',
+    customsEntry: 'The submitted customs entry, with its MRN / 已申报的报关单及其MRN号',
+    // 2026-12-01: after we asked for changes to the entry they sent.
+    customsEntryAmended: 'The amended customs entry, with its MRN / 修改后的报关单及其MRN号',
 });
+
+// Our answer to a customs file (src/lib/customs-steps.js answerOf), as the email says it:
+// what was decided, what the forwarder does next, and what our note is called.
+const CUSTOMS_ANSWER_WORDS = Object.freeze({
+    draft_approved: {
+        title: 'Draft customs entry approved / 报关单草稿已核准',
+        next: ['You can lodge the entry as drafted. Once it is lodged, upload the submitted entry with its MRN on the container’s page.', '请按此草稿申报。申报后，请在集装箱页面上传已申报的报关单及其 MRN 号。'],
+        note: 'Our note / 我方备注',
+    },
+    draft_declined: {
+        title: 'Draft customs entry declined / 报关单草稿未核准',
+        next: ['Please do not lodge it as it is. Correct the draft and upload it again on the container’s page: we check it again.', '请勿按此草稿申报。请修改后在集装箱页面重新上传，我方将再次核对。'],
+        note: 'Reason / 原因',
+    },
+    entry_approved: {
+        title: 'Customs entry approved / 报关单已核准',
+        next: ['Thank you. Nothing more is needed for this entry.', '谢谢。此报关单无需再提交资料。'],
+        note: 'Our note / 我方备注',
+    },
+    entry_changes: {
+        title: 'Customs entry: changes needed / 报关单需要修改',
+        next: ['Please amend the entry, then upload the amended entry with its MRN on the container’s page: we check it again.', '请修改报关单，然后在集装箱页面上传修改后的报关单及其 MRN 号，我方将再次核对。'],
+        note: 'What to change / 需修改内容',
+    },
+});
+
+/**
+ * The fixed block under the email that tells a forwarder our answer to a
+ * customs file (docs/forwarder-containers.md "The customs entry, in two
+ * steps"): the container, the file, the answer, our note, what to do next, and
+ * the button to the container's page. '' for an answer it has no words for.
+ */
+function customsAnswerBlockHtml({ answer, containerName, filename, mrn, note, url }) {
+    const words = CUSTOMS_ANSWER_WORDS[answer];
+    if (!words) return '';
+    const rows = [['Container / 集装箱', escapeHtml(containerName || '')], ['File / 文件', escapeHtml(filename || '')]];
+    if (mrn) rows.push(['MRN', escapeHtml(mrn)]);
+    const said = String(note ?? '').trim();
+    if (said) rows.push([words.note, escapeHtml(said).replace(/\r?\n/g, '<br>')]);
+    return [
+        boxOpen,
+        lead(`<strong>${words.title}</strong>`),
+        facts(rows),
+        lead(words.next[0]),
+        lead(words.next[1]),
+        button(url, 'Open the container / 打开集装箱页面'),
+        linkFallback(url),
+        boxClose,
+    ].join('');
+}
 
 /**
  * The fixed block under the container email's body
@@ -961,6 +1013,6 @@ module.exports = {
     bookingFinished, requestState, isEditable, validateOptions, validateStaffAnswer,
     validateBookingRef, optionalText,
     money, serviceLabel, requestFacts, movementsHtml, movementBlockHtml, quoteBlockHtml, optionFacts, bookingBlockHtml,
-    CONTAINER_ASK_LABELS, containerBlockHtml, clearanceBlockHtml,
+    CONTAINER_ASK_LABELS, containerBlockHtml, clearanceBlockHtml, CUSTOMS_ANSWER_WORDS, customsAnswerBlockHtml,
     groupContentsBySupplier, contentsHtml, contentsSnapshot, contentsDrift,
 };

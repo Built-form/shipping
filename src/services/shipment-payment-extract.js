@@ -29,6 +29,8 @@ const {
     supplierKey, loadShipmentContext, loadRepackagedContext, loadMemberPurchaseOrders, loadQcLines, shareAllocations,
 } = require('./shipment-payments');
 const { readPlaceOf } = require('../lib/payment-documents');
+const PM = require('../lib/invoice-po-match');
+const { judgeDescriptions } = require('./invoice-description-judge');
 const { EXTRA_KINDS, OTHER_CHARGES_SCHEMA } = require('../lib/payment-extras');
 
 // Flash reads the figures; the judging (lines vs the box, invoice vs what is
@@ -62,7 +64,7 @@ Then extract:
 - dueTerms — the payment-timing wording, verbatim and short.
 - containerRefs, blRefs — container numbers and bill-of-lading numbers printed on the document.
 - poRefs — every purchase order reference printed anywhere on it.
-- lines — the GOODS only, one entry per product billed: poRef (mapped to one of OUR PO numbers when you can), jfCode (OUR product code for that line, chosen from the purchase orders you were given, when the product clearly matches; else null), piRef (the supplier's own invoice/PI number if the line cites one), sku (the supplier's own code as printed), description, qty, unitPrice, amount. QC sample units are lines too, with their _FQC code as jfCode. Never put a charge in lines.
+- lines — the GOODS only, one entry per product billed: poRef (mapped to one of OUR PO numbers when you can), jfCode (OUR product code for that line, chosen from the purchase orders you were given, when the product clearly matches; else null), piRef (the supplier's own invoice/PI number if the line cites one), sku (the supplier's own code as printed), description (the line's description of the goods exactly as printed on the document, or its item name when it prints no description — never our name for the product from the purchase orders below; null if it prints neither), qty, unitPrice, amount. QC sample units are lines too, with their _FQC code as jfCode. Never put a charge in lines.
 - otherCharges — every amount billed that is NOT goods: mould or tooling, handling, freight, samples, testing, packaging, bank charges, surcharges — and any discount or credit, as a NEGATIVE amount. One entry each: description (as printed), amount, kind (one of: ${EXTRA_KINDS.join(', ')}). A deposit the document nets off is depositDeducted, not a charge. Empty when there are none.
 - bank — the beneficiary and remittance details exactly as printed. Never reformat or invent account numbers.
 - rawText — the payment-terms and bank-details section copied verbatim, so a human can check the parsed figures.
@@ -467,6 +469,7 @@ function compareInvoiceToContainer({ extract, context, supplierName }) {
         for (const l of po.lines || []) {
             ours.push({
                 poId: po.id, poNumber: po.poNumber, jfCode: l.jfCode || null, productName: l.productName || null,
+                poDescription: l.poDescription || null,
                 qty: l.quantity != null ? Number(l.quantity) : null, unitPrice: l.unitPrice != null ? Number(l.unitPrice) : null,
                 total: l.quantity != null && l.unitPrice != null ? Math.round(Number(l.quantity) * Number(l.unitPrice) * 100) / 100 : null,
             });
@@ -485,7 +488,7 @@ function compareInvoiceToContainer({ extract, context, supplierName }) {
         const groupKey = `${l.poId}|${code || `name:${descKey(l.productName) || i}`}`;
         let g = groupAt.get(groupKey);
         if (!g) {
-            g = { index: groups.length, poId: l.poId, poNumber: l.poNumber, code, jfCode: l.jfCode, productName: l.productName, desc: descKey(l.productName), rows: [], invoiceRows: [] };
+            g = { index: groups.length, poId: l.poId, poNumber: l.poNumber, code, jfCode: l.jfCode, productName: l.productName, poDescription: l.poDescription, desc: descKey(l.productName), rows: [], invoiceRows: [] };
             groupAt.set(groupKey, g);
             groups.push(g);
         }
@@ -820,6 +823,8 @@ function compareInvoiceToContainer({ extract, context, supplierName }) {
         }
         lines.push({
             poNumber, jfCode: unit.groups[0].jfCode, productName: unit.groups[0].productName,
+            // The item name the PO prints: productName can be our internal one.
+            poDescription: unit.groups[0].poDescription,
             ourQty, invoiceQty, ourUnitPrice, invoiceUnitPrice: sameOrNull(invPrices), ourTotal, invoiceTotal,
             issues,
             // How many rows of the box, and the invoice's own lines as printed.
@@ -848,7 +853,7 @@ function compareInvoiceToContainer({ extract, context, supplierName }) {
     // A QC units invoice does not bill the goods: none of them is missing.
     const missing = billsGoods
         ? groups.filter(g => !g.invoiceRows.length).map(g => ({
-            poNumber: g.poNumber, jfCode: g.jfCode, productName: g.productName,
+            poNumber: g.poNumber, jfCode: g.jfCode, productName: g.productName, poDescription: g.poDescription,
             qty: sumOrNull(g.rows.map(l => l.qty)), total: sumOrNull(g.rows.map(l => l.total)),
         }))
         : [];
@@ -1110,6 +1115,20 @@ function documentAmountOf(extract) {
     return money(extract.amountDueNow) ?? money(extract.totalAmount);
 }
 
+/** A commercial invoice against the PO (lib/invoice-po-match.js): the
+ *  description of the goods and the quantity. Null for any other upload. The
+ *  descriptions are judged by a second model call: hold no connection. */
+async function matchInvoiceToPo({ doc, extract, check, context, supplierName, judge = judgeDescriptions }) {
+    const key = supplierKey(supplierName);
+    const mine = (context.purchaseOrders || []).filter(p => p.supplierKey === key || sameSupplier(p.supplier, supplierName));
+    if (!PM.isCommercialInvoice({ doc, check, hasGoods: mine.some(p => (p.lines || []).length > 0) })) return null;
+    const index = buildRefIndex(mine);
+    const namedPos = [...(extract.poRefs || []), ...(extract.lines || []).map(l => l && l.poRef)]
+        .map(ref => (ref ? matchPoRef(ref, index) : null)).filter(Boolean).map(po => po.poNumber);
+    const judged = await judge(PM.descriptionPairs(check), { models: [GEMINI_MODEL_DEFAULT, FALLBACK_MODEL] });
+    return PM.buildPoMatch({ check, judged, namedPos });
+}
+
 /** Read one uploaded document and write what it says. Owns its own
  *  connections: the pool has a single one, so none is held across the model
  *  call. Never throws — a failure is recorded on the document row. */
@@ -1175,24 +1194,37 @@ async function runShipmentPaymentExtraction(pool, { documentId, userEmail = null
         return { failed: e.code || 'MODEL_CALL_FAILED' };
     }
 
-    // (c) Write what it found.
-    const conn = await pool.getConnection();
+    // (c) What it says against what we hold. The description of the goods is
+    // a second model call, so this too holds no connection.
+    let extract;
+    let supplierName;
+    let check;
+    let poMatch;
     try {
-        const extract = read.parsed;
-        const currency = (extract.currency || context.shipmentCurrency || 'USD').toUpperCase().slice(0, 3);
+        extract = read.parsed;
         // The record is filed under the supplier the operator uploaded it
         // against — the name the page groups by — not the spelling printed on
         // the letterhead ("SUZHOU SUNMED CO.,LTD." would open a row of its own).
-        const supplierName = (doc.supplier_name || extract.supplierName || '').trim().slice(0, 255);
+        supplierName = (doc.supplier_name || extract.supplierName || '').trim().slice(0, 255);
         // Line by line against what is in the box, for an invoice with a box —
         // a proforma (read as a deposit invoice: "PI & PL", "30 % deposit, 70 %
         // balance") uploaded on a container prices the same goods, so it is
         // checked too — and against the supplier's QC units for a QC invoice
         // on the supplier alone. A remittance proves a payment and is applied
         // by an operator (Record payment), never by the reader.
-        const check = shouldCheck({ documentKind: extract.documentKind, hasShipment: doc.shipment_id != null, qcUpload: !!context.qcUpload, repackaged })
-            ? compareInvoiceToContainer({ extract, context, supplierName: supplierName || doc.supplier_name || '' })
+        check = shouldCheck({ documentKind: extract.documentKind, hasShipment: doc.shipment_id != null, qcUpload: !!context.qcUpload, repackaged })
+            ? compareInvoiceToContainer({ extract, context, supplierName })
             : null;
+        poMatch = await matchInvoiceToPo({ doc, extract, check, context, supplierName });
+    } catch (e) {
+        log.error('[shipment-payment-extract] check failed', { documentId, error: e.message });
+        await finishFailed(pool, documentId, 'CHECK_FAILED', e.message, userEmail);
+        return { failed: 'CHECK_FAILED' };
+    }
+
+    // (d) Write what it found.
+    const conn = await pool.getConnection();
+    try {
         // The figure it shows (what it states payable, else its total) — for the
         // line split (goods only: charges are not split across POs) and the
         // "does it belong here" check only.
@@ -1206,6 +1238,7 @@ async function runShipmentPaymentExtraction(pool, { documentId, userEmail = null
             ...extract,
             fit,
             check,
+            poMatch,
             allocations: matched.allocations,
             matchedLines: matched.matchedLines,
             unmatchedLines: matched.unmatchedLines,
@@ -1291,6 +1324,7 @@ module.exports = {
     promptFor,
     shouldCheck,
     noPaymentReason,
+    matchInvoiceToPo,
     readDocument,
     runShipmentPaymentExtraction,
 };

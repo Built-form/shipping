@@ -76,6 +76,8 @@ const { registerPiSubmissionRoutes } = require('../services/pi-submission-routes
 const { registerPlSubmissionRoutes } = require('../services/pl-submission-routes');
 const { registerCiSubmissionRoutes } = require('../services/ci-submission-routes');
 const { registerPaymentDocumentRefileRoutes } = require('../services/payment-document-refile-routes');
+const { registerInvoiceDecisionRoutes } = require('../services/invoice-decision-routes');
+const invoicePoMatchLib = require('../lib/invoice-po-match');
 const { registerFileTransferRoutes } = require('../services/file-transfer-routes');
 const { registerArtworkConfirmationRoutes } = require('../services/artwork-confirmation-routes');
 const { registerFreightQuoteRoutes } = require('../services/freight-quote-routes');
@@ -10614,6 +10616,10 @@ function shipmentPaymentDocumentRowToJson(r) {
         extractError: r.extract_error || null,
         extractedAt: r.extracted_at?.toISOString?.() ?? r.extracted_at ?? null,
         extracted: parseJsonColumn(r.extract_json),
+        // A commercial invoice against the PO, and what was decided about it
+        // (docs/invoice-po-match.md). Null for any other upload, and for reads
+        // made before it existed.
+        poMatch: invoicePoMatchLib.poMatchOf(r, Date.now()),
         uploadedByEmail: r.uploaded_by_email || null,
         // An invoice accepted from a forwarder's page on the supplier portal
         // (docs/forwarder-containers.md): the upload it came from, and whose it is.
@@ -12983,6 +12989,22 @@ registerPaymentDocumentRefileRoutes(app, {
     log,
 });
 
+// ── Commercial invoice vs PO: approve or reject ───────────────────────────
+// (/api/v1/shipment-payment-documents/:id/po-decision) An invoice whose
+// description of goods or quantity does not match the PO holds the supplier's
+// balance for that container. Guide: docs/invoice-po-match.md.
+registerInvoiceDecisionRoutes(app, {
+    withConnection,
+    ready: async () => {
+        await auditLogSchemaReady;
+        await shipmentPaymentsSchemaReady;
+        await emailTemplatesSchemaReady;
+    },
+    getEmailTemplate, renderTemplate,
+    shipmentPaymentDocumentRowToJson,
+    log,
+});
+
 // ── Supplier-portal file transfers (/api/v1/file-transfers) ──────────────
 // Files suppliers send us through the portal (jportal.file_transfers,
 // direction from_supplier), opened and downloaded here, and files staff send a
@@ -13097,6 +13119,9 @@ registerForwarderUploadRoutes(app, {
     startExtraction: startShipmentPaymentExtraction,
     startCustomsCheck: customsEntryRoutes.startForUpload,
     documentJson: shipmentPaymentDocumentRowToJson,
+    // The email that tells a forwarder our answer to a customs draft or entry.
+    getEmailTemplate,
+    renderTemplate,
     log,
 });
 

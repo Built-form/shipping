@@ -171,10 +171,14 @@ async function loadShipmentContext(conn, shipmentId) {
     if (pos.length) {
         const ph = pos.map(() => '?').join(',');
         const [lines] = await conn.query(
-            `SELECT purchase_order_id, jf_code, product_name, quantity, unit_price
-               FROM orders
-              WHERE deleted_at IS NULL AND shipment_id = ? AND purchase_order_id IN (${ph})
-              ORDER BY purchase_order_id, id`,
+            // po_description: the item name the PO PDF prints (loadPoForPdf in
+            // orders.js: the product master's, else the order's own). A subquery,
+            // so a code twice in the master cannot double a line.
+            `SELECT o.purchase_order_id, o.jf_code, o.product_name, o.quantity, o.unit_price,
+                    COALESCE((SELECT NULLIF(TRIM(p.name), '') FROM jfpro_products p WHERE p.jfcode = o.jf_code LIMIT 1), o.product_name) AS po_description
+               FROM orders o
+              WHERE o.deleted_at IS NULL AND o.shipment_id = ? AND o.purchase_order_id IN (${ph})
+              ORDER BY o.purchase_order_id, o.id`,
             [shipmentId, ...pos.map(p => p.id)]
         );
         for (const l of lines) {
@@ -182,6 +186,7 @@ async function loadShipmentContext(conn, shipmentId) {
             linesByPo.get(l.purchase_order_id).push({
                 jfCode: l.jf_code || null,
                 productName: l.product_name || null,
+                poDescription: l.po_description || null,
                 quantity: l.quantity != null ? Number(l.quantity) : null,
                 unitPrice: l.unit_price != null ? Number(l.unit_price) : null,
             });

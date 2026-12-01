@@ -98,6 +98,59 @@ A fifth kind, `customs_entry` (PDF, PNG or JPEG; 15 MB): the entry as customs to
 - **On accept** it is written, in its one form, to `shipment_forwarder_documents.reference` (new, `2026-11-24_10`), and the document is listed with it. An entry whose note is not an MRN is refused before anything is copied: `409 BAD_REFERENCE` (`allowedNext: ['reject']`).
 - The container email asks the customs holder for both: the draft "if you send one", and the entry with its MRN.
 
+### The customs entry, in two steps (2026-12-01)
+
+The two kinds above are the two steps of one thing, and all three apps now show them as that:
+
+| Step | File | Our answer | Then |
+|---|---|---|---|
+| 1. Draft (optional) | `customs_draft` | **approved** (accept), or **declined** with a reason (reject) | declined: the forwarder corrects it and sends it again. Approved: they lodge the entry |
+| 2. Submitted entry | `customs_entry`, with its MRN. The first thing sent when no draft is | **approved** (accept), or **changes needed** with what to change (reject) | changes: the forwarder amends the entry and sends the amended one, until one is approved |
+
+Each file is checked against our documents when it arrives (`docs/customs-entry-check.md`), and the report is in front of the decision in ShipLine. It never bars one.
+
+**Nothing new is stored.** A step is read off that forwarder's uploads of its kind (`open` = with us, `received` = approved, `rejected` = declined / changes needed), by `src/lib/customs-steps.js` (`customsSteps`); the portal's page holds the same rule and test vectors (its `web/src/lib/customsSteps.ts`).
+
+| `stage` | Means | `waitingOn` |
+|---|---|---|
+| `none` | nothing sent | `forwarder` |
+| `draft_checking` | a draft is with us | `us` |
+| `draft_declined` | we declined the draft; a corrected one is owed | `forwarder` |
+| `draft_approved` | the draft is approved; the submitted entry is owed | `forwarder` |
+| `entry_checking` | a submitted entry is with us | `us` |
+| `entry_changes` | we asked for changes; the amended entry is owed | `forwarder` |
+| `approved` | the submitted entry is approved | `nobody` |
+
+A step with anything still waiting is `checking`; otherwise it is what we answered its newest file. An entry outranks a draft; when both are answered the newer answer stands (a draft of the amendment may follow an entry we asked changes to).
+
+**The tab read** gives it per attached forwarder: `forwarders[].customs` = `{ stage, waitingOn, draft: { state, rounds, uploadId, open }, entry: { state, rounds, uploadId, reference } }` for the company that holds the customs duty, `null` for any other (and where the portal's files cannot be read). `draft.state` is `none | skipped | checking | declined | approved` (`skipped`: an entry came with no draft); `entry.state` is `none | checking | changes | approved`. Each customs upload also carries `round` (1 for the first of its kind that forwarder sent, 2 for the corrected or amended one).
+
+**The two decisions** are the same routes, with two things more for these two kinds:
+
+| Body | On | What |
+|---|---|---|
+| `note` | accept | a few words the forwarder reads beside "Approved" (up to 500 characters, optional), kept in the upload's `decided_note`. Ignored for any other kind. `400 NOTE_TOO_LONG` |
+| `notify: true` | accept, reject | our answer is also emailed to that forwarder's contacts: the answer, our note, what to do next, and the button to the container's page (template `freight_customs_answer`, seeded by `2026-12-01_30`) |
+
+Both answer `emailed`: `null` when no email was asked for, else `{ status: 'sent' | 'failed' | 'skipped', to, reason }`. The email goes **after** the decision is committed and never undoes it: a `failed` or `skipped` one (`NO_CONTACTS`, `PORTAL_URL_UNSET`, `NOT_THEIR_DUTY`: a file dismissed because its company no longer handles the customs is told to nobody) leaves the decision standing, and the forwarder reads it on the portal. A sent one is one more row of `freight_container_notices` (so the tab's "last emailed" says it) and an audit row (`answer_emailed` / `answer_email_failed` on the `forwarder_upload`). On a server with `PI_NOTIFY_REDIRECT_TO` set (test) it goes to that mailbox instead.
+
+**The container email** asks the customs holder only for what the two steps still wait for (`customsAsks`): the draft and the entry while nothing is sent or a draft was declined; the entry alone once a draft is approved; the **amended** entry (`customsEntryAmended`) after we asked for changes; nothing while something of theirs is with us, nor once the entry is approved.
+
+**On the portal** the forwarder sees the same two steps: one line saying where the whole thing stands, a draft card and a submitted-entry card. A draft is refused there once the entry itself is with us or approved (`409 CUSTOMS_DRAFT_CLOSED`); an entry is always taken, so an amended one can follow an approved one.
+
+#### A draft or entry the forwarder emailed us (2026-12-01)
+
+A forwarder that emails its draft or its submitted entry is not asked to upload it as well. Our team add it by hand (`POST /api/v1/shipments/:id/forwarder-documents`, `kind` `customs_draft` or `customs_entry`: in ShipLine, "Add one they emailed" in the steps, which asks whether it is the draft or the final entry; or Forwarder documents), and **it goes through the same two steps**: it waits for our answer, is checked against our documents, and is approved or sent back with a note.
+
+- **Where its answer is kept.** An upload keeps our answer on its own row in the portal's schema; a paper added here has no upload, so it is kept on the document: `shipment_forwarder_documents.review_status` (`open` | `approved` | `returned`), `decided_note`, `decided_by_email`, `decided_at` (migration `2026-12-01_31`, additive and nullable). `review_status` NULL is "not a step": every bill of lading and other paper, a customs paper accepted from the portal, and **every paper added before this** (none is turned into a step).
+- **Adding one** sets `review_status = 'open'` for the two customs kinds; anything else is filed as before. Its report is started by the FORWARDER tab, as for any customs document.
+- **Answering one**: `POST /api/v1/forwarder-documents/:id/approve` `{ note?, notify? }` and `POST /api/v1/forwarder-documents/:id/return` `{ note, notify? }` → `{ ok, document, emailed }`, with the same notes, the same email and the same `emailed` as an upload's accept and reject. Under the row's lock, answered once. `403 CANNOT_DECIDE` · `404 NOT_FOUND` · `400 NOTE_REQUIRED` | `NOTE_TOO_LONG` · `409 NOT_A_STEP` (not a customs paper our team added, or one from before papers were steps) · `409 ALREADY_DECIDED`. Audit: `approve` / `return` on the `shipment_forwarder_document`.
+- **A kept document** says it in the tab read: `review` (`open` | `approved` | `returned` | null), `decidedNote`, `decidedBy`, `decidedAt`, `round`.
+- **The steps** count it with the forwarder's uploads: `customsSteps` takes both, and the newer file is told by **when it came** (`at`), then by id, since the two have ids of their own. A step's `uploadId` / `documentId` names the file it stands on by where it is kept. A section's `toReview` counts the added papers that still wait. A paper added for a company that does not hold the customs duty is in no section's steps; ShipLine lists it apart, and it is answered all the same (no email goes: `NOT_THEIR_DUTY`).
+- **On the portal** the forwarder sees it in its step, marked as sent by email and added by our team, with our answer, and is no longer asked to upload it. The portal reads it through the definer view **`portal_forwarder_customs_papers_v`** (migration `2026-12-01_32`: one row per added paper that is a step, with the forwarder it is for and our answer, no storage key), granted to its login by `2026-12-01_33` (`SELECT` on that view alone; the user agreed on 2026-12-01).
+
+Not done: the FROM FORWARDERS list across containers (and the Freight tab's count) lists what forwarders uploaded, not the papers our team added that still wait; a container's own FORWARDER tab counts them. Two entries for one container (two MRNs) are read as two versions of one.
+
 ### A delivery booking (the delivery leg through Freight quotes)
 
 A quote request has a **kind** (`docs/freight-quotes.md`, "A delivery request"): a `delivery` request goes to a UK haulier, and its booking has scope `delivery`: it covers the delivery duty alone. So a container can hold **two live bookings, one per leg**: one that covers the freight and one that covers the delivery (an end-to-end booking covers both, and leaves room for neither).

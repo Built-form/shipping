@@ -67,7 +67,7 @@ function build({ row = UPLOAD(), shipment = SHIPMENT(), bookings = [], forwarder
         [/FROM `jportal`\.forwarder_uploads u .*WHERE u\.id = \? FOR UPDATE/, () => [state.row ? [{ ...state.row }] : []]],
         [/FROM `jportal`\.forwarder_uploads u .*WHERE u\.id = \?$/, () => [state.row ? [{ ...state.row }] : []]],
         [/^UPDATE `jportal`\.forwarder_uploads SET filed_key = \?/, (p) => { if (state.row && state.row.filed_key == null) state.row.filed_key = p[0]; return [{ affectedRows: 1 }]; }],
-        [/^UPDATE `jportal`\.forwarder_uploads SET review_status = 'received'/, (p) => { Object.assign(state.row, { review_status: 'received', decided_by: p[0], filed_id: p[1], decided_at_iso: '2026-11-23T12:00:00Z' }); return [{ affectedRows: 1 }]; }],
+        [/^UPDATE `jportal`\.forwarder_uploads SET review_status = 'received'/, (p) => { Object.assign(state.row, { review_status: 'received', decided_by: p[0], decided_note: p[1], filed_id: p[2], decided_at_iso: '2026-11-23T12:00:00Z' }); return [{ affectedRows: 1 }]; }],
         [/^UPDATE `jportal`\.forwarder_uploads SET review_status = 'rejected'/, (p) => { Object.assign(state.row, { review_status: 'rejected', decided_note: p[0], decided_by: p[1], decided_at_iso: '2026-11-23T12:00:00Z' }); return [{ affectedRows: 1 }]; }],
         [/FROM shipments WHERE id = \? FOR UPDATE/, () => [shipment ? [shipment] : []]],
         [/FROM freight_bookings fb JOIN freight_quote_requests fr .* FOR UPDATE OF fb/, () => [bookings]],
@@ -165,7 +165,8 @@ test('accept an invoice: copied to our bucket at a key made once, filed under th
     assert.deepEqual(ins.params.slice(4), ['invoice 339.pdf', put.Key, `https://po.example/${put.Key}`, 'application/pdf', PDF.length,
         'Uploaded by the forwarder on the supplier portal (forwarder upload 70).', 'mei@fwd.example', 70, 4]);
     const mark = t.db.wrote(/SET review_status = 'received'/)[0];
-    assert.deepEqual(mark.params, ['ops@us.com', 900, 70]);
+    // Who, our words beside an approval (none: only a customs draft or entry carries any), what it was filed as, which upload.
+    assert.deepEqual(mark.params, ['ops@us.com', null, 900, 70]);
     assert.match(mark.sql, /WHERE id = \? AND upload_status = 'sent' AND review_status = 'open'$/);
     assert.deepEqual(t.audits.map(a => [a.entityType, a.entityId, a.action]), [['shipment_payment_document', 900, 'create'], ['forwarder_upload', 70, 'accept']]);
     // Its reading starts only once everything is committed.
@@ -679,8 +680,9 @@ test('add a bill of lading: put in the forwarder documents\' folder and filed un
     assert.match(put.Key, UUID_KEY);
     assert.ok(put.Body.equals(PDF));
     const [ins] = t.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
-    assert.match(ins.sql, /\(shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, reference, filename, s3_key, public_url, content_type, file_size, forwarder_upload_id, uploaded_by_email, accepted_by_email\) VALUES \(\?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, NULL, \?, \?\)$/);
-    assert.deepEqual(ins.params, [1214, '339', 3, 'DCG', 'bill_of_lading', null, 'B/L 339.pdf', put.Key, `https://po.example/${put.Key}`, 'application/pdf', PDF.length, 'ops@us.com', 'ops@us.com']);
+    assert.match(ins.sql, /\(shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, reference, filename, s3_key, public_url, content_type, file_size, forwarder_upload_id, uploaded_by_email, accepted_by_email, review_status\) VALUES \(\?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, NULL, \?, \?, \?\)$/);
+    // The last one says whether it is a step of the customs entry: a bill of lading is not, it is filed.
+    assert.deepEqual(ins.params, [1214, '339', 3, 'DCG', 'bill_of_lading', null, 'B/L 339.pdf', put.Key, `https://po.example/${put.Key}`, 'application/pdf', PDF.length, 'ops@us.com', 'ops@us.com', null]);
     assert.deepEqual(t.audits, [{
         entityType: 'shipment_forwarder_document', entityId: 902, action: 'create', before: null,
         after: { shipmentId: 1214, forwarderId: 3, kind: 'bill_of_lading', filename: 'B/L 339.pdf', fileSize: PDF.length, source: 'staff' },
@@ -804,4 +806,107 @@ test('add a bigger file: refused when it never arrived, is over 15 MB, or is not
     // A fault of ours is not "never arrived".
     const t = buildAdd({ object: { error: Object.assign(new Error('SlowDown'), { name: 'SlowDown' }) } });
     assert.equal((await t.add(staged)).status, 500);
+});
+
+// ── a customs paper our team added goes through the entry's two steps (2026-12-01) ──
+
+const APPROVE_DOC = 'POST /api/v1/forwarder-documents/:id(\\d+)/approve';
+const RETURN_DOC = 'POST /api/v1/forwarder-documents/:id(\\d+)/return';
+const PAPER = (over = {}) => ({
+    id: 902, shipment_id: 1214, forwarder_id: 3, forwarder_name: 'DCG', kind: 'customs_draft', reference: null, filename: 'cds draft.pdf', public_url: 'https://po.example/x',
+    content_type: 'application/pdf', file_size: PDF.length, forwarder_upload_id: null, uploaded_by_email: 'ops@us.com', accepted_by_email: 'ops@us.com', deleted_at: null,
+    created_at_iso: '2026-12-01T13:00:00Z', review_status: 'open', decided_note: null, decided_by_email: null, decided_at_iso: null, ...over,
+});
+// The paper as it stands; the answer's own write changes it, so the read after it sees that.
+function buildPaper(paper = PAPER(), over = {}) {
+    const now = paper ? { ...paper } : null;
+    const t = build({
+        rules: [
+            [/FROM shipment_forwarder_documents d WHERE d\.id = \?/, () => [now ? [{ ...now }] : []]],
+            [/^UPDATE shipment_forwarder_documents SET review_status = \?/, (p) => { Object.assign(now, { review_status: p[0], decided_note: p[1], decided_by_email: p[2], decided_at_iso: '2026-12-01T14:00:00Z' }); return [{ affectedRows: 1 }]; }],
+        ],
+        ...over,
+    });
+    return { ...t, answer: (route, body, req = {}) => t.call(route, { params: { id: '902' }, body, ...req }) };
+}
+
+test('add a customs draft or entry: it is a step that waits for our answer; any other paper is filed', async () => {
+    for (const [kind, extra, review] of [['customs_draft', {}, 'open'], ['customs_entry', { reference: MRN }, 'open'], ['other', {}, null], ['bill_of_lading', {}, null]]) {
+        const t = buildAdd();
+        assert.equal((await t.add(BL({ kind, ...extra }))).status, 201, kind);
+        assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), review, kind);
+        assert.equal(t.audits[0].after.review, review ?? undefined, kind);
+    }
+});
+
+test('a paper our team added says where it stands as a step; nothing else does', async () => {
+    const waiting = await buildPaper().answer(APPROVE_DOC, {});
+    assert.deepEqual([waiting.status, waiting.body.ok, waiting.body.document.review, waiting.body.document.decidedBy, waiting.body.document.decidedNote, waiting.body.emailed], [200, true, 'approved', 'ops@us.com', null, null]);
+    // One accepted from the portal, another kind, and one from before papers were steps are not steps.
+    for (const paper of [PAPER({ forwarder_upload_id: 70 }), PAPER({ kind: 'bill_of_lading' }), PAPER({ review_status: null }), PAPER({ review_status: undefined })]) {
+        const t = buildPaper(paper);
+        const r = await t.answer(APPROVE_DOC, {});
+        assert.deepEqual([r.status, r.body.code], [409, 'NOT_A_STEP']);
+        assert.equal(t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/).length, 0);
+        assert.deepEqual(t.audits, []);
+    }
+});
+
+test('approve an added paper: under the row’s lock, with our words when we wrote some, and it is answered once', async () => {
+    const t = buildPaper(PAPER({ kind: 'customs_entry', reference: MRN }));
+    const r = await t.answer(APPROVE_DOC, { note: '  Thank you  ' });
+    assert.equal(r.status, 200);
+    assert.deepEqual([r.body.document.review, r.body.document.decidedNote, r.body.document.decidedAt], ['approved', 'Thank you', '2026-12-01T14:00:00Z']);
+    const sql = sqlOf(t);
+    assert.match(sql[sql.indexOf('BEGIN') + 1], /FROM shipment_forwarder_documents d WHERE d\.id = \? FOR UPDATE$/);
+    const [write] = t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/);
+    assert.match(write.sql, /WHERE id = \? AND review_status = 'open' AND deleted_at IS NULL$/);
+    assert.deepEqual(write.params, ['approved', 'Thank you', 'ops@us.com', 902]);
+    assert.deepEqual(t.audits, [{
+        entityType: 'shipment_forwarder_document', entityId: 902, action: 'approve', before: { review: 'open' },
+        after: { review: 'approved', kind: 'customs_entry', shipmentId: 1214, forwarderId: 3, note: 'Thank you' }, userEmail: 'ops@us.com',
+    }]);
+    // The portal's own tables are not touched: this paper has no upload there.
+    assert.equal(t.db.wrote(/jportal/).length, 0);
+    // Asked again: it was answered.
+    const again = await t.answer(APPROVE_DOC, {});
+    assert.deepEqual([again.status, again.body.code], [409, 'ALREADY_DECIDED']);
+    assert.deepEqual((await t.answer(RETURN_DOC, { note: 'Wrong origin' })).body.code, 'ALREADY_DECIDED');
+});
+
+test('return an added paper: a draft is declined, an entry sent back for changes, and the reason is required', async () => {
+    const t = buildPaper();
+    const r = await t.answer(RETURN_DOC, { note: 'Item 3: commodity code 3926909790' });
+    assert.deepEqual([r.status, r.body.document.review, r.body.document.decidedNote], [200, 'returned', 'Item 3: commodity code 3926909790']);
+    assert.deepEqual(t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/)[0].params, ['returned', 'Item 3: commodity code 3926909790', 'ops@us.com', 902]);
+    assert.equal(t.audits[0].action, 'return');
+    for (const note of [undefined, '', '  ', 'no']) {
+        const no = buildPaper();
+        const refused = await no.answer(RETURN_DOC, { note });
+        assert.deepEqual([refused.status, refused.body.code, refused.body.field], [400, 'NOTE_REQUIRED', 'note'], String(note));
+        assert.equal(no.db.asked.length, 0);
+    }
+    const long = buildPaper();
+    for (const route of [RETURN_DOC, APPROVE_DOC]) {
+        const refused = await long.answer(route, { note: 'x'.repeat(501) });
+        assert.deepEqual([refused.status, refused.body.code], [400, 'NOTE_TOO_LONG'], route);
+    }
+    assert.equal(long.db.asked.length, 0);
+});
+
+test('answer an added paper: only a role that may decide, only one that exists, and an email is asked for by `notify` alone', async () => {
+    for (const route of [APPROVE_DOC, RETURN_DOC]) {
+        const no = buildPaper(PAPER(), { userType: 'accountant' });
+        const r = await no.answer(route, { note: 'Wrong origin' });
+        assert.deepEqual([r.status, r.body.code], [403, 'CANNOT_DECIDE'], route);
+        assert.equal(no.db.asked.length, 0);
+        for (const gone of [null, PAPER({ deleted_at: '2026-12-01 13:30:00' })]) {
+            const missing = await buildPaper(gone).answer(route, { note: 'Wrong origin' });
+            assert.deepEqual([missing.status, missing.body.code], [404, 'NOT_FOUND'], route);
+        }
+    }
+    // `notify`: the forwarder is to be emailed. Here the portal's address is not set, so none goes, and the answer stands.
+    const t = buildPaper();
+    const r = await t.answer(RETURN_DOC, { note: 'Wrong origin', notify: true });
+    assert.deepEqual([r.status, r.body.document.review, r.body.emailed], [200, 'returned', { status: 'skipped', to: [], reason: 'PORTAL_URL_UNSET' }]);
 });

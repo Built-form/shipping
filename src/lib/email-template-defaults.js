@@ -709,6 +709,33 @@ const FREIGHT_CLEARANCE_TEMPLATE = {
 };
 DEFAULT_EMAIL_TEMPLATES.push(FREIGHT_CLEARANCE_TEMPLATE);
 
+// "Our answer to your customs entry" (docs/forwarder-containers.md "The customs entry, in
+// two steps"; seeded by 2026-12-01_30_seed_freight_customs_answer_template.js). Sent when
+// our team approve or decline a DRAFT customs entry, or approve or ask for changes to the
+// SUBMITTED one, on a container's FORWARDER tab, to the contacts of the forwarder that
+// handles its customs. One template for the four answers: the sender appends a fixed block
+// under this body with the container, the file, the answer, our note and what to do next,
+// and the button to the container's page. {forwarder} {containerName} {document} (draft
+// customs entry / customs entry) and {answer} (approved / declined / changes needed) are
+// HTML-escaped by the sender.
+const FREIGHT_CUSTOMS_ANSWER_TEMPLATE_KEY = 'freight_customs_answer';
+const FREIGHT_CUSTOMS_ANSWER_TEMPLATE = {
+    key: FREIGHT_CUSTOMS_ANSWER_TEMPLATE_KEY,
+    name: 'Freight customs entry answer',
+    category: 'Freight',
+    description: 'Emailed to the forwarder that handles a container’s customs when we answer a customs file they uploaded: a draft entry approved or declined, or the submitted entry approved or sent back for changes. The container, the file, our answer, our note and what to do next are added under this text, with the button that opens the container’s page on the supplier portal. Tokens: {forwarder} {containerName} {document} {answer}.',
+    subject: 'Container {containerName} – {document} {answer} / 集装箱 {containerName} 报关单核对结果',
+    bodyHtml: [
+        FREIGHT_GREETING,
+        '<p>Greetings,</p>',
+        '<p>We have checked the {document} you sent for container <strong>{containerName}</strong> against our documents. Our answer is below.</p>',
+        '<p>您好，</p>',
+        '<p>我方已将贵司就集装箱 <strong>{containerName}</strong> 提交的报关文件与我方单据核对，结果如下。</p>',
+        FREIGHT_SIGNOFF,
+    ].join(''),
+};
+DEFAULT_EMAIL_TEMPLATES.push(FREIGHT_CUSTOMS_ANSWER_TEMPLATE);
+
 // "We are waiting for ready dates" (src/services/ready-date-reminders.js,
 // docs/ready-date-reminders.md; seeded by
 // 2026-11-18_20_seed_ready_date_reminder_template.js). Sent by the system, not
@@ -770,7 +797,34 @@ const FORWARDER_INVOICE_REMINDER_TEMPLATE = {
 };
 DEFAULT_EMAIL_TEMPLATES.push(FORWARDER_INVOICE_REMINDER_TEMPLATE);
 
+// "Your invoice does not match the PO" (src/services/invoice-decision-routes.js,
+// docs/invoice-po-match.md; seeded by
+// 2026-12-01_21_seed_commercial_invoice_rejected_template.js). Sent when our
+// team reject a commercial invoice. Every body token is HTML-escaped or built
+// by the sender (lib/invoice-po-match.js buildRejectionVars).
+const COMMERCIAL_INVOICE_REJECTED_TEMPLATE_KEY = 'commercial_invoice_rejected';
+const COMMERCIAL_INVOICE_REJECTED_TEMPLATE = {
+    key: COMMERCIAL_INVOICE_REJECTED_TEMPLATE_KEY,
+    name: 'Commercial invoice not accepted',
+    category: 'Supplier portal',
+    description: 'Sent to a supplier when our team reject their commercial invoice because it does not match the purchase order, with the reason and a link to upload a corrected one. Tokens: {invoice} {shipment} {note} {noteHtml} {portalLinkHtml}.',
+    subject: 'Corrected invoice needed – {invoice} – shipment {shipment} / 请提供更正后的发票',
+    bodyHtml: [
+        '<div style="font-family:Helvetica,Arial,sans-serif;font-size:14px;color:#222;line-height:1.5;">',
+        '<p>Greetings,</p>',
+        '<p>We could not accept your commercial invoice <strong>{invoice}</strong> for shipment {shipment}, because it does not match our purchase order. Please see the reason below and send us a corrected invoice.</p>',
+        '<p>您好，</p>',
+        '<p>很抱歉，您为货运 {shipment} 提供的商业发票 <strong>{invoice}</strong> 与我们的采购订单不一致，我们未能接受。请查看以下原因，并提供更正后的发票。</p>',
+        '{noteHtml}',
+        '{portalLinkHtml}',
+        '<p>Kind Regards,<br>Operations Team.<br>JFA Medical Ltd.</p>',
+        '</div>',
+    ].join(''),
+};
+DEFAULT_EMAIL_TEMPLATES.push(COMMERCIAL_INVOICE_REJECTED_TEMPLATE);
+
 module.exports = {
+    COMMERCIAL_INVOICE_REJECTED_TEMPLATE_KEY, COMMERCIAL_INVOICE_REJECTED_TEMPLATE,
     READY_DATE_REMINDER_TEMPLATE_KEY, READY_DATE_REMINDER_TEMPLATE,
     FORWARDER_INVOICE_REMINDER_TEMPLATE_KEY, FORWARDER_INVOICE_REMINDER_TEMPLATE,
     PAYMENT_PROOF_TEMPLATES,
@@ -780,6 +834,7 @@ module.exports = {
     FREIGHT_DELIVERY_TEMPLATES, FREIGHT_DELIVERY_REQUEST_TEMPLATE_KEY, FREIGHT_DELIVERY_BOOKING_TEMPLATE_KEY,
     FREIGHT_CONTAINER_TEMPLATE_KEY, FREIGHT_CONTAINER_TEMPLATE,
     FREIGHT_CLEARANCE_TEMPLATE_KEY, FREIGHT_CLEARANCE_TEMPLATE,
+    FREIGHT_CUSTOMS_ANSWER_TEMPLATE_KEY, FREIGHT_CUSTOMS_ANSWER_TEMPLATE,
     DEFAULT_EMAIL_TEMPLATES, SUPPLIER_PI_TEMPLATE_KEYS, QC_VISIT_TEMPLATE_KEYS, PO_PORTAL_TEMPLATE_KEY,
     SAMPLE_ORDER_PORTAL_TEMPLATE_KEY,
     SIGNED_PI_TEMPLATE_KEY,

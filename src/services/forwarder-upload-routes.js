@@ -5,14 +5,31 @@
 // container's page of the supplier portal, and what our team do with each.
 //
 //   GET    /api/v1/forwarder-uploads/:id/file     a five-minute link to the file, in the portal's bucket
-//   POST   /api/v1/forwarder-uploads/:id/accept   { preset? }  file it with the container
-//   POST   /api/v1/forwarder-uploads/:id/reject   { note }     send it back; the forwarder reads the note
+//   POST   /api/v1/forwarder-uploads/:id/accept   { preset?, note?, notify? }  file it with the container
+//   POST   /api/v1/forwarder-uploads/:id/reject   { note, notify? }            send it back; the forwarder reads the note
+//
+// THE CUSTOMS ENTRY, IN TWO STEPS (the user, 2026-12-01; src/lib/customs-steps.js). A draft
+// entry (optional) is APPROVED (accept) or DECLINED with a reason (reject); the submitted
+// entry is APPROVED (accept) or sent back for CHANGES (reject), and the forwarder sends the
+// amended one until one is approved. The same two routes, with two things more for these
+// two kinds of file:
+//   note    on an accept: a few words the forwarder reads beside "Approved" (optional)
+//   notify  true: the answer is also emailed to that forwarder's contacts, with our note and
+//           the button to the container's page. After the decision is committed, and never
+//           its undoing: `emailed` in the answer says what became of the email
+//           ({ status: 'sent' | 'failed' | 'skipped', to, reason }).
+// A draft or entry the forwarder EMAILED us, which our team add by hand, goes through the
+// same two steps: added, it waits for our answer (its row's review_status, 2026-12-01_31),
+// and is approved or sent back by the two forwarder-documents routes above. The portal
+// reads it through portal_forwarder_customs_papers_v.
 //   DELETE /api/v1/forwarder-documents/:id        remove a filed document: a bill of lading, by anyone who may decide;
 //                                                 any other, by an admin or whoever accepted or added it
 // And the papers our team add for a forwarder themselves (2026-11-30):
 //   POST   /api/v1/shipments/:id/forwarder-documents
 //          { kind, forwarderId, filename, reference?, dataBase64 | s3Key }
 //   POST   /api/v1/forwarder-documents/upload-url  { filename, contentType }: for a file over 4 MB
+//   POST   /api/v1/forwarder-documents/:id/approve { note?, notify? }  a customs draft or entry our team
+//   POST   /api/v1/forwarder-documents/:id/return  { note, notify? }   added: answered like an upload
 // Deciding and adding: admin and standard users (403 CANNOT_DECIDE otherwise; the tab's
 // read says `canDecide` first, and ShipLine never calls a route that would
 // answer 403).
@@ -55,12 +72,30 @@ const { v4: uuidv4 } = require('uuid');
 const { GetObjectCommand, PutObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl: defaultGetSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const FC = require('../lib/forwarder-containers');
+const CS = require('../lib/customs-steps');
+const F = require('../lib/freight-quotes');
+const poPortalEmail = require('../lib/po-portal-email');
+const { escapeHtml, wrapEmail } = require('../lib/email-layout');
+const { FREIGHT_CUSTOMS_ANSWER_TEMPLATE_KEY } = require('../lib/email-template-defaults');
 const { isAccessDenied, explainRefusal } = require('../lib/portal-scan');
 const { supplierKey } = require('../lib/payment-documents');
 const { jportalSchema } = require('../lib/jportal');
+const { sendEmail: defaultSendEmail } = require('./email-send');
 const defaultLog = require('../lib/logger');
 
+// The emails to a forwarder about a container (forwarder-container-routes.js NOTICE_TABLE,
+// which requires this file): an answer to a customs file is one more of them.
+const NOTICE_TABLE = 'freight_container_notices';
+// What the email's subject says of the file and of our answer ({document} {answer}).
+const ANSWER_SUBJECT = Object.freeze({
+    draft_approved: ['draft customs entry', 'approved'],
+    draft_declined: ['draft customs entry', 'declined'],
+    entry_approved: ['customs entry', 'approved'],
+    entry_changes: ['customs entry', 'changes needed'],
+});
+
 const ER_NO_SUCH_TABLE = 1146;
+const ER_BAD_FIELD = 1054;
 const ER_BAD_DB = 1049;
 const ER_DUP_ENTRY = 1062;
 const ER_LOCK_DEADLOCK = 1213;
@@ -203,8 +238,86 @@ async function readUploads(conn, shipmentId, duties, env = process.env) {
     return out;
 }
 
+/** The file of customsSteps an upload (as uploadJson gives it) is; null when it is not one. */
+function customsFileOf(upload) {
+    if (!upload || !CS.isCustomsKind(upload.kind)) return null;
+    const state = upload.state === 'open' ? 'waiting' : upload.state === 'received' ? 'approved' : upload.state === 'rejected' ? 'returned' : null;
+    return state ? { id: upload.id, source: 'upload', kind: upload.kind, state, at: upload.sentAt || null, reference: upload.reference || null } : null;
+}
+
+/** The file of customsSteps a paper our team added (as documentJson gives it) is; null when it is not a step. */
+function customsFileOfPaper(doc) {
+    const state = doc && CS.isCustomsKind(doc.kind) ? CS.DOCUMENT_STATE[doc.review] : null;
+    return state ? { id: doc.id, source: 'document', kind: doc.kind, state, at: doc.createdAt || null, reference: doc.reference || null } : null;
+}
+
+/** Everything of one forwarder that is a file of its customs entry: what it uploaded, and what our team added for it. */
+function customsFilesOf(files, papers) {
+    const uploads = [...((files && files.customsDraft) || []), ...((files && files.customsEntry) || [])];
+    return [...uploads.map(customsFileOf), ...(papers || []).map(customsFileOfPaper)].filter(Boolean);
+}
+
+/**
+ * Where a forwarder's customs entry stands on a container: the two steps of
+ * src/lib/customs-steps.js, from its uploads as readUploads lists them
+ * ({ customsDraft, customsEntry }) and the papers our team added for it
+ * (`papers`: documentJson rows of that forwarder).
+ */
+function customsOf(files, papers = []) {
+    return CS.customsSteps(customsFilesOf(files, papers));
+}
+
+/**
+ * Says on each of those files which one of its step it is (`round`: 1 for the
+ * first that came, 2 for the corrected draft or the amended entry), counted
+ * over the uploads and the added papers together. Writes on the rows given.
+ */
+function stampRounds(files, papers = []) {
+    const rounds = CS.roundsOf(customsFilesOf(files, papers));
+    for (const u of [...((files && files.customsDraft) || []), ...((files && files.customsEntry) || [])]) {
+        if (rounds.has(`upload:${u.id}`)) u.round = rounds.get(`upload:${u.id}`);
+    }
+    for (const d of papers || []) {
+        if (rounds.has(`document:${d.id}`)) d.round = rounds.get(`document:${d.id}`);
+    }
+}
+
+/**
+ * The same steps, read for one forwarder alone (the container email, which
+ * reads no other file). Null when the portal's tables are not on this server:
+ * the email then asks for the draft and the entry, as it always did.
+ */
+async function customsStepsFor(conn, shipmentId, forwarderId, env = process.env) {
+    try {
+        const [rows] = await conn.query(
+            `SELECT u.id, u.kind, u.note, u.upload_status, u.review_status, DATE_FORMAT(u.sent_at, ${ISO}) AS sent_at_iso
+               FROM ${jportalSchema(env)}.forwarder_uploads u
+              WHERE u.shipment_id = ? AND u.forwarder_id = ? AND u.kind IN (?) AND u.upload_status = 'sent'`,
+            [shipmentId, forwarderId, CS.CUSTOMS_KINDS]
+        );
+        const [papers] = await conn.query(
+            `SELECT d.id, d.kind, d.reference, d.review_status, d.forwarder_upload_id, d.deleted_at, DATE_FORMAT(d.created_at, ${ISO}) AS created_at_iso
+               FROM shipment_forwarder_documents d
+              WHERE d.shipment_id = ? AND d.forwarder_id = ? AND d.kind IN (?) AND d.deleted_at IS NULL AND d.review_status IS NOT NULL`,
+            [shipmentId, forwarderId, CS.CUSTOMS_KINDS]
+        );
+        return CS.customsSteps([...rows.map(CS.fileOfRow), ...papers.map(CS.fileOfDocument)].filter(Boolean));
+    } catch (e) {
+        if (!(e && (e.errno === ER_NO_SUCH_TABLE || e.errno === ER_BAD_DB))) throw e;
+        return null;
+    }
+}
+
 const DOCUMENT_COLUMNS = `d.id, d.shipment_id, d.forwarder_id, d.forwarder_name, d.kind, d.reference, d.filename, d.public_url, d.content_type, d.file_size,
-        d.forwarder_upload_id, d.uploaded_by_email, d.accepted_by_email, d.deleted_at, DATE_FORMAT(d.created_at, ${ISO}) AS created_at_iso`;
+        d.forwarder_upload_id, d.uploaded_by_email, d.accepted_by_email, d.deleted_at, DATE_FORMAT(d.created_at, ${ISO}) AS created_at_iso,
+        d.review_status, d.decided_note, d.decided_by_email, DATE_FORMAT(d.decided_at, ${ISO}) AS decided_at_iso`;
+/**
+ * A customs draft or entry our team added by hand is a step of the entry, answered like an
+ * upload (2026-12-01_31): 'open' (waiting for our answer) | 'approved' | 'returned'. Null for
+ * anything that is not one: another kind, a paper accepted from the portal (its upload holds
+ * the answer), and one added before papers were steps.
+ */
+const reviewOf = d => (d.forwarder_upload_id == null && CS.isCustomsKind(d.kind) && CS.DOCUMENT_STATE[d.review_status] ? d.review_status : null);
 /**
  * Who may remove a filed document, of those who may decide: any of them a bill
  * of lading (the user, 2026-11-30); any other kind, only an admin or whoever
@@ -230,6 +343,11 @@ const documentJson = (d, actor) => ({
     acceptedByEmail: d.accepted_by_email || null,
     createdAt: d.created_at_iso || null,
     canRemove: mayRemoveDocument(d, actor),
+    // Where it stands as a step of the customs entry, and our answer; null when it is not one.
+    review: reviewOf(d),
+    decidedNote: reviewOf(d) ? (d.decided_note || null) : null,
+    decidedBy: reviewOf(d) ? (d.decided_by_email || null) : null,
+    decidedAt: reviewOf(d) ? (d.decided_at_iso || null) : null,
 });
 
 /** A container's filed forwarder documents (its bills of lading), newest first. */
@@ -287,11 +405,115 @@ function registerForwarderUploadRoutes(app, deps) {
         // A shipment payment document as the invoice routes answer it.
         documentJson: invoiceJson = d => ({ id: d.id, filename: d.filename }),
         getSignedUrl = defaultGetSignedUrl,
+        // The email that tells a forwarder our answer to a customs file (`notify`): the
+        // stored template, else its in-code default.
+        sendEmail = defaultSendEmail,
+        getEmailTemplate = async () => ({ subject: null, bodyHtml: '' }),
+        renderTemplate = (str, vars) => (str == null ? str : String(str).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m))),
         log = defaultLog,
         env = process.env,
     } = deps;
     const portalBucket = () => env.PI_UPLOADS_BUCKET || process.env.PI_UPLOADS_BUCKET || null;
     const jp = () => jportalSchema(env);
+
+    /**
+     * Our answer to a customs file, emailed to its forwarder's contacts: the answer, our
+     * note, what to do next and the button to the container's page. Called once the
+     * decision is committed. It never throws and never undoes the decision: the caller is
+     * told what became of the email. No connection is held while it is sent.
+     *   answer  customs-steps answerOf: draft_approved | draft_declined | entry_approved | entry_changes
+     * → { status: 'sent' | 'failed' | 'skipped', to: [address], reason: string | null }
+     */
+    //   uploadId | documentId  the file: one the forwarder uploaded, or a paper our team added for it
+    async function tellForwarder(req, { uploadId = null, documentId = null, answer, note }) {
+        const skipped = reason => ({ status: 'skipped', to: [], reason });
+        const words = ANSWER_SUBJECT[answer];
+        if (!words) return skipped('NOT_A_CUSTOMS_FILE');
+        let to = [];
+        try {
+            const base = poPortalEmail.portalBaseOf(env);
+            if (!base) return skipped('PORTAL_URL_UNSET');
+            const found = await withConnection(async (conn) => {
+                const row = uploadId != null ? await paperOfUpload(conn, uploadId) : await paperOfDocument(conn, documentId);
+                if (!row) return null;
+                const [contacts] = await conn.query('SELECT email FROM forwarder_contacts WHERE forwarder_id = ? AND deleted_at IS NULL ORDER BY id ASC', [row.forwarder_id]);
+                const [ships] = await conn.query('SELECT reference FROM shipments WHERE id = ?', [row.shipment_id]);
+                return { row, contacts, reference: (ships[0] && ships[0].reference) || row.container_ref || String(row.shipment_id), tpl: await getEmailTemplate(conn, FREIGHT_CUSTOMS_ANSWER_TEMPLATE_KEY) };
+            });
+            if (!found) return skipped('NO_SUCH_FILE');
+            const { row, contacts, reference, tpl } = found;
+            // A file whose company does not handle the customs here (any more) has no page to open: nobody is told.
+            if (!row.theirs) return skipped('NOT_THEIR_DUTY');
+            to = [...new Set(contacts.map(c => String(c.email || '').trim().toLowerCase()).filter(Boolean))];
+            if (!to.length) return skipped('NO_CONTACTS');
+
+            const vars = { forwarder: row.forwarder_name || '', containerName: reference, document: words[0], answer: words[1] };
+            const subject = (renderTemplate(tpl.subject, vars) || `Container ${reference} – ${words[0]} ${words[1]}`).replace(/[\r\n]+/g, ' ').slice(0, 500);
+            const escaped = Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, escapeHtml(v)]));
+            const html = wrapEmail({
+                title: subject,
+                bodyHtml: (renderTemplate(tpl.bodyHtml, escaped) || '') + F.customsAnswerBlockHtml({
+                    answer, containerName: reference, filename: row.filename, mrn: row.mrn, note,
+                    url: FC.containerUrl(base, row.shipment_id),
+                }),
+            });
+            // On test, every email to an outside company goes to one mailbox instead (as invoice-decision-routes.js).
+            const redirect = String(env.PI_NOTIFY_REDIRECT_TO || '').trim();
+            const sent = await sendEmail({ kind: 'forwarder.customs_answer', to: redirect || to, subject: redirect ? `[for ${to.join(', ')}] ${subject}` : subject, html });
+            const reason = sent.ok ? null : [sent.reason, sent.detail].filter(Boolean).join(': ').slice(0, 300) || 'not sent';
+            await withConnection(async (conn) => {
+                if (sent.ok) {
+                    // One more email to that forwarder about the container: the tab's "last emailed" says it.
+                    await conn.query(
+                        `INSERT INTO ${NOTICE_TABLE} (shipment_id, shipment_reference, forwarder_id, send_key, status, sent_to, subject, front_message_uid, sent_by_email, sent_at)
+                         VALUES (?, ?, ?, ?, 'sent', ?, ?, ?, ?, UTC_TIMESTAMP())`,
+                        [row.shipment_id, reference, row.forwarder_id, uuidv4(), JSON.stringify(to), subject, sent.messageId || null, req.userEmail || null]
+                    );
+                }
+                await recordAudit(conn, {
+                    entityType: uploadId != null ? 'forwarder_upload' : 'shipment_forwarder_document', entityId: uploadId != null ? uploadId : documentId,
+                    action: sent.ok ? 'answer_emailed' : 'answer_email_failed', before: null,
+                    after: { answer, to, subject, ...(sent.ok ? { messageId: sent.messageId || null } : { reason }) },
+                    userEmail: req.userEmail || null,
+                });
+            }).catch(e => log.warn('[forwarder-uploads] the answer’s email was not recorded', { uploadId, documentId, error: e.message }));
+            return sent.ok ? { status: 'sent', to, reason: null } : { status: 'failed', to, reason };
+        } catch (e) {
+            log.warn('[forwarder-uploads] the answer could not be emailed', { uploadId, documentId, answer, error: e.message });
+            return { status: 'failed', to, reason: 'The email could not be prepared.' };
+        }
+    }
+    // What that email needs of a file, whichever row holds it. `theirs`: its company handles
+    // the customs of the container now, as the portal's own view has it.
+    async function paperOfUpload(conn, id) {
+        const row = await readOne(conn, id);
+        if (!row) return null;
+        const mrn = FC.uploadReference(row);
+        return {
+            shipment_id: Number(row.shipment_id), forwarder_id: Number(row.forwarder_id), forwarder_name: row.forwarder_name || '', filename: row.filename,
+            container_ref: row.container_ref || null, mrn: (mrn && mrn.reference) || null, theirs: FC.kindAllowed(row.kind, FC.dutiesOfFlags(row)),
+        };
+    }
+    async function paperOfDocument(conn, id) {
+        const [rows] = await conn.query(
+            `SELECT d.shipment_id, d.forwarder_id, d.kind, d.filename, d.reference, d.shipment_reference, COALESCE(f.name, d.forwarder_name) AS forwarder_name,
+                    c.does_freight, c.does_delivery, c.does_customs
+               FROM shipment_forwarder_documents d
+               LEFT JOIN forwarders f ON f.id = d.forwarder_id
+               LEFT JOIN portal_forwarder_containers_v c
+                      ON c.shipment_id = d.shipment_id AND c.forwarder_id = d.forwarder_id AND c.link_source IN ('booking', 'container', 'duty')
+              WHERE d.id = ? AND d.deleted_at IS NULL`,
+            [id]
+        );
+        const row = rows[0];
+        if (!row) return null;
+        return {
+            shipment_id: Number(row.shipment_id), forwarder_id: Number(row.forwarder_id), forwarder_name: row.forwarder_name || '', filename: row.filename,
+            container_ref: row.shipment_reference || null, mrn: row.reference || null, theirs: FC.kindAllowed(row.kind, FC.dutiesOfFlags(row)),
+        };
+    }
+    /** `notify` on a decision of a customs file: is the forwarder to be emailed our answer? */
+    const wantsEmail = (body, kind) => Boolean(body) && body.notify === true && CS.isCustomsKind(kind);
 
     const route = (label, fn) => async (req, res) => {
         try {
@@ -302,6 +524,8 @@ function registerForwarderUploadRoutes(app, deps) {
             if (e instanceof Refusal) return res.status(e.status).json(e.body);
             if (portalMissing(e)) return res.status(503).json(PORTAL_UNAVAILABLE);
             if (e && e.errno === ER_NO_SUCH_TABLE) return res.status(503).json(NOT_MIGRATED);
+            // The answer's columns on a forwarder document (2026-12-01_31) are not on this server yet.
+            if (e && e.errno === ER_BAD_FIELD && /review_status|decided_/i.test(String(e.sqlMessage || e.message || ''))) return res.status(503).json(NOT_MIGRATED);
             log.error(`[${label}]`, e);
             res.status(500).json({ error: 'An internal error occurred.' });
         }
@@ -394,6 +618,11 @@ function registerForwarderUploadRoutes(app, deps) {
         const bucket = portalBucket();
         if (!bucket || !poBucket) throw new Refusal(500, 'NOT_CONFIGURED', null, 'PI_UPLOADS_BUCKET / PO_DOCS_BUCKET not configured.');
         const preset = typeof (req.body || {}).preset === 'string' && req.body.preset.trim() ? req.body.preset.trim().slice(0, 100) : DEFAULT_PHOTO_PRESET;
+        // A few words beside "Approved", for the forwarder: kept only with a customs draft or entry.
+        const approvalNote = FC.cleanNote((req.body || {}).note) || null;
+        if (approvalNote && approvalNote.length > FC.NOTE_MAX) {
+            throw new Refusal(400, 'NOTE_TOO_LONG', { field: 'note' }, `The note must be ${FC.NOTE_MAX} characters or fewer.`);
+        }
 
         // 1. The rules, before anything is read from S3.
         const first = await withConnection(async (conn) => {
@@ -565,18 +794,20 @@ function registerForwarderUploadRoutes(app, deps) {
                 if (e && e.errno === ER_DUP_ENTRY) return { duplicate: true };
                 throw e;
             }
+            // An approved customs file may carry a few words of ours, which its forwarder reads.
+            const said = CS.isCustomsKind(locked.kind) ? approvalNote : null;
             const [done] = await conn.query(
                 `UPDATE ${jp()}.forwarder_uploads
-                    SET review_status = 'received', decided_by = ?, decided_at = UTC_TIMESTAMP(), decided_note = NULL, filed_id = ?
+                    SET review_status = 'received', decided_by = ?, decided_at = UTC_TIMESTAMP(), decided_note = ?, filed_id = ?
                   WHERE id = ? AND upload_status = 'sent' AND review_status = 'open'`,
-                [actor.email || 'shipline', filed.id, id]
+                [actor.email || 'shipline', said, filed.id, id]
             );
             // The row is locked, so this cannot miss; if it does, nothing is committed.
             if (done.affectedRows !== 1) throw new Error(`forwarder_uploads ${id} was not open at accept`);
             await recordAudit(conn, {
                 entityType: 'forwarder_upload', entityId: id, action: 'accept',
                 before: { reviewStatus: 'open' },
-                after: { reviewStatus: 'received', kind: locked.kind, filedAs: filed.as, filedId: filed.id, shipmentId: shipment.id, forwarderId: Number(owner.forwarderId), containerRefWhenSent: locked.container_ref || null },
+                after: { reviewStatus: 'received', kind: locked.kind, filedAs: filed.as, filedId: filed.id, shipmentId: shipment.id, forwarderId: Number(owner.forwarderId), containerRefWhenSent: locked.container_ref || null, ...(said ? { note: said } : {}) },
                 userEmail: actor.email,
             });
             return { filed };
@@ -587,7 +818,11 @@ function registerForwarderUploadRoutes(app, deps) {
             const now = await readOne(conn, id);
             return { filed: (await filedOf(conn, { ...now, filed_id: out.filed.id })) || out.filed, upload: uploadJson(now) };
         });
-        res.json({ ...reply, replayed: false });
+        // The forwarder is told by email when the page asked for it: only of the decision made here.
+        const emailed = wantsEmail(req.body, row.kind)
+            ? await tellForwarder(req, { uploadId: id, answer: CS.answerOf(row.kind, 'accept'), note: approvalNote })
+            : null;
+        res.json({ ...reply, replayed: false, emailed });
         // 4. An invoice's usual read, after the response; a customs document's check against what we hold.
         if (out.filed.as === 'invoice') startExtraction(req, out.filed.id);
         else if (row.kind === 'customs_draft' || row.kind === 'customs_entry') startCustomsCheck(req, { shipmentId: Number(row.shipment_id), uploadId: id });
@@ -605,6 +840,7 @@ function registerForwarderUploadRoutes(app, deps) {
                 problem === 'long' ? `The note must be ${FC.NOTE_MAX} characters or fewer.` : `Say what is wrong in at least ${FC.NOTE_MIN} characters: the forwarder reads it.`);
         }
         const note = FC.cleanNote(req.body.note);
+        let kind = null;
         const upload = await withConnection(async (conn) => {
             await inDecision(conn, async () => {
                 const locked = await lockOne(conn, id);
@@ -613,6 +849,7 @@ function registerForwarderUploadRoutes(app, deps) {
                 // Sending back is a decision too: a ShipLine build that has no words for
                 // this kind of file must name it (`kind`), or it cannot send it back.
                 if (!FC.clientKnowsKind(locked.kind, (req.body || {}).kind)) throw refuse('CLIENT_TOO_OLD', ['reload']);
+                kind = locked.kind;
                 await conn.query(
                     `UPDATE ${jp()}.forwarder_uploads
                         SET review_status = 'rejected', decided_note = ?, decided_by = ?, decided_at = UTC_TIMESTAMP()
@@ -628,7 +865,12 @@ function registerForwarderUploadRoutes(app, deps) {
             });
             return uploadJson(await readOne(conn, id));
         });
-        res.json({ ok: true, upload });
+        // A draft declined, or changes asked to the entry: emailed with the reason when the page
+        // asked for it. A file dismissed because it is no longer its forwarder's is told to nobody.
+        const emailed = wantsEmail(req.body, kind)
+            ? await tellForwarder(req, { uploadId: id, answer: CS.answerOf(kind, 'reject'), note })
+            : null;
+        res.json({ ok: true, upload, emailed });
     }));
 
     const filenameOf = (b) => {
@@ -732,17 +974,20 @@ function registerForwarderUploadRoutes(app, deps) {
 
         const document = await withConnection(conn => inDecision(conn, async () => {
             const { shipment, forwarder } = await gate(conn, true);
+            // A customs draft or entry is a step of the customs entry (2026-12-01): added here it
+            // waits for our answer, exactly as one uploaded on the portal does. Any other paper is filed.
+            const review = CS.isCustomsKind(kind) ? 'open' : null;
             const [ins] = await conn.query(
                 `INSERT INTO shipment_forwarder_documents
                     (shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, reference, filename, s3_key, public_url, content_type, file_size,
-                     forwarder_upload_id, uploaded_by_email, accepted_by_email)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+                     forwarder_upload_id, uploaded_by_email, accepted_by_email, review_status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
                 [shipment.id, shipment.reference || String(shipment.id), forwarder.id, forwarder.name || null, kind, reference, filename, s3Key, publicS3Url(s3Key),
-                    file.contentType, fileSize, actor.email, actor.email]
+                    file.contentType, fileSize, actor.email, actor.email, review]
             );
             await recordAudit(conn, {
                 entityType: 'shipment_forwarder_document', entityId: Number(ins.insertId), action: 'create', before: null,
-                after: { shipmentId: shipment.id, forwarderId: forwarder.id, kind, filename, fileSize, source: 'staff', ...(reference ? { reference } : {}) },
+                after: { shipmentId: shipment.id, forwarderId: forwarder.id, kind, filename, fileSize, source: 'staff', ...(reference ? { reference } : {}), ...(review ? { review } : {}) },
                 userEmail: actor.email,
             });
             const [rows] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ?`, [ins.insertId]);
@@ -752,6 +997,60 @@ function registerForwarderUploadRoutes(app, deps) {
         // every document that has never had one (customs-entry-routes.js, `missing`).
         res.status(201).json({ document });
     }));
+
+    // ── POST /api/v1/forwarder-documents/:id/approve   { note?, notify? } ────
+    // ── POST /api/v1/forwarder-documents/:id/return    { note, notify? } ─────
+    // Our answer to a customs draft or entry our team added by hand (the forwarder
+    // emailed it instead of uploading): the same two answers as an upload's accept
+    // and reject. A draft is approved or declined, the submitted entry approved or
+    // sent back for changes; `note` is read by the forwarder (required on a return),
+    // and `notify: true` also emails the answer to its contacts (`emailed`). Only a
+    // paper that is a step and still waits (review_status 'open').
+    //   → { ok, document, emailed }
+    //   403 CANNOT_DECIDE · 404 NOT_FOUND · 400 NOTE_REQUIRED | NOTE_TOO_LONG
+    //   409 NOT_A_STEP (not a customs paper our team added, or added before papers were steps)
+    //   409 ALREADY_DECIDED
+    const answerDocument = decision => route(`POST /forwarder-documents/:id/${decision === 'accept' ? 'approve' : 'return'}`, async (req, res) => {
+        mustDecide(req);
+        const id = idOf(req);
+        const actor = actorOf(req);
+        const approving = decision === 'accept';
+        const said = FC.cleanNote((req.body || {}).note);
+        if (said.length > FC.NOTE_MAX) throw new Refusal(400, 'NOTE_TOO_LONG', { field: 'note' }, `The note must be ${FC.NOTE_MAX} characters or fewer.`);
+        if (!approving && said.length < FC.NOTE_MIN) {
+            throw new Refusal(400, 'NOTE_REQUIRED', { field: 'note' }, `Say what is wrong in at least ${FC.NOTE_MIN} characters: the forwarder reads it.`);
+        }
+        const note = said || null;
+        const out = await withConnection(conn => inDecision(conn, async () => {
+            const [rows] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ? FOR UPDATE`, [id]);
+            const doc = rows[0];
+            if (!doc || doc.deleted_at) throw new Refusal(404, 'NOT_FOUND', null, 'Document not found.');
+            const review = reviewOf(doc);
+            if (!review) throw new Refusal(409, 'NOT_A_STEP', { allowedNext: [] }, 'This document is not waiting for an answer: only a customs draft or entry our team added is approved or sent back here.');
+            if (review !== 'open') throw refuse('ALREADY_DECIDED');
+            const next = approving ? 'approved' : 'returned';
+            await conn.query(
+                `UPDATE shipment_forwarder_documents
+                    SET review_status = ?, decided_note = ?, decided_by_email = ?, decided_at = UTC_TIMESTAMP()
+                  WHERE id = ? AND review_status = 'open' AND deleted_at IS NULL`,
+                [next, note, actor.email || 'shipline', id]
+            );
+            await recordAudit(conn, {
+                entityType: 'shipment_forwarder_document', entityId: id, action: approving ? 'approve' : 'return',
+                before: { review: 'open' },
+                after: { review: next, kind: doc.kind, shipmentId: Number(doc.shipment_id), forwarderId: Number(doc.forwarder_id), ...(note ? { note } : {}) },
+                userEmail: actor.email,
+            });
+            const [now] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ?`, [id]);
+            return { kind: doc.kind, document: documentJson(now[0], actor) };
+        }));
+        const emailed = wantsEmail(req.body, out.kind)
+            ? await tellForwarder(req, { documentId: id, answer: CS.answerOf(out.kind, decision), note })
+            : null;
+        res.json({ ok: true, document: out.document, emailed });
+    });
+    app.post('/api/v1/forwarder-documents/:id(\\d+)/approve', answerDocument('accept'));
+    app.post('/api/v1/forwarder-documents/:id(\\d+)/return', answerDocument('reject'));
 
     // ── DELETE /api/v1/forwarder-documents/:id ──────────────────────────────
     // A filed document, removed (kept in the table, out of every list) by whoever
@@ -777,4 +1076,4 @@ function registerForwarderUploadRoutes(app, deps) {
     }));
 }
 
-module.exports = { registerForwarderUploadRoutes, UPLOAD_REFUSAL_TEXT, readUploads, readDocuments, listUploads, uploadJson };
+module.exports = { registerForwarderUploadRoutes, UPLOAD_REFUSAL_TEXT, readUploads, readDocuments, listUploads, uploadJson, customsOf, stampRounds, customsStepsFor };

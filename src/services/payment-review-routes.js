@@ -15,6 +15,7 @@
 
 const L = require('../lib/payment-reviews');
 const { TABLE: USERS_TABLE } = require('../lib/allowed-emails');
+const { invoiceHold } = require('./invoice-decision-routes');
 
 const REVIEW_SELECT = `SELECT r.*, u.display_name AS reviewer_name
                          FROM payment_reviews r
@@ -89,6 +90,11 @@ function registerPaymentReviewRoutes(app, { withConnection, recordAudit, auditLo
                         amount: v.amount, currency: v.currency,
                     });
                     if (d.refuse) { await conn.rollback(); return { fail: d.refuse }; }
+                    // A commercial invoice that does not match the PO holds its
+                    // supplier's balance until someone approves it, or a
+                    // matching one replaces it (docs/invoice-po-match.md).
+                    const hold = await invoiceHold(conn, v.paymentKey);
+                    if (hold) { await conn.rollback(); return { fail: hold }; }
                     for (const id of d.supersede) {
                         const before = L.reviewRowToJson(active.find(r => r.id === id));
                         await conn.query(

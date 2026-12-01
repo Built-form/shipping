@@ -202,11 +202,15 @@ function registerPaymentDocumentRefileRoutes(app, deps) {
                     shipmentId: doc.shipment_id ?? null, shipmentReference: doc.shipment_reference ?? null, supplierName: doc.supplier_name ?? null,
                 };
                 const to = { kind: body.kind, ...place };
-                // The read is reset: its old fit and check were against the old place.
+                // The read is reset: its old fit and check were against the old
+                // place. So were its match with the PO and any decision on it
+                // (lib/invoice-po-match.js): the new read asks again. The
+                // audit log keeps the decision.
                 await conn.query(
                     `UPDATE shipment_payment_documents
                         SET shipment_id = ?, shipment_reference = ?, supplier_name = ?, supplier_key = ?,
-                            extract_status = 'processing', extract_error = NULL
+                            extract_status = 'processing', extract_error = NULL,
+                            extract_json = JSON_REMOVE(extract_json, '$.poMatch'), po_decision_json = NULL
                       WHERE id = ?`,
                     [place.shipmentId, place.shipmentReference, place.supplierName, SP.supplierKey(place.supplierName), id]
                 );

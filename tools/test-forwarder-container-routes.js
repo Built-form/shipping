@@ -1190,6 +1190,8 @@ test('tab: the bills of lading filed for the container, and who may remove each'
     assert.deepEqual(r.body.documents, [{
         id: 902, kind: 'bill_of_lading', source: 'portal', reference: null, forwarderId: 4, forwarderName: 'test2forwarder', filename: 'bl.pdf', url: 'https://po.example/forwarder-documents/x/bl.pdf', contentType: 'application/pdf', fileSize: 9,
         uploadedByEmail: 'mei@fwd.example', acceptedByEmail: 'kim@us.com', createdAt: '2026-11-23T12:00:00Z', canRemove: true,
+        // Not a step of the customs entry (2026-12-01): a bill of lading is filed, never answered.
+        review: null, decidedNote: null, decidedBy: null, decidedAt: null,
     }]);
     r = await build(baseRules({ documents })).call(TAB, { userType: 'accountant' });
     assert.equal(r.body.documents[0].canRemove, false);
@@ -1582,7 +1584,11 @@ test('tab: a draft customs entry is in the section of the company that handles c
     const r = await t.call(TAB);
     const [freight, customs] = r.body.forwarders;
     assert.deepEqual(customs.uploads.customsDraft.map(u => [u.id, u.kind, u.theirs, u.actionable]), [[90, 'customs_draft', true, true]]);
-    assert.equal(customs.asks.includes('customsDraft'), true);
+    // The entry's two steps (2026-12-01): its draft is with us, so the email asks it for nothing more of the customs.
+    assert.deepEqual([customs.customs.stage, customs.customs.waitingOn, customs.customs.draft.state, customs.customs.entry.state], ['draft_checking', 'us', 'checking', 'none']);
+    assert.equal(customs.asks.includes('customsDraft'), false);
+    assert.equal(customs.asks.includes('customsEntry'), false);
+    assert.equal(freight.customs, null, 'a company that does not handle the customs has no steps');
     // The freight forwarder sent one too: it does not handle customs here, so it can only be sent back.
     assert.deepEqual(freight.uploads.customsDraft.map(u => [u.id, u.theirs, u.actionable]), [[91, false, false]]);
     assert.equal(freight.asks.includes('customsDraft'), false);

@@ -65,7 +65,7 @@ const { jportalSchema } = require('../lib/jportal');
 const { escapeHtml, wrapEmail } = require('../lib/email-layout');
 const { FREIGHT_CONTAINER_TEMPLATE_KEY, FREIGHT_CLEARANCE_TEMPLATE_KEY } = require('../lib/email-template-defaults');
 const sync = require('./shipment-sync');
-const { readUploads, readDocuments, listUploads } = require('./forwarder-upload-routes');
+const { readUploads, readDocuments, listUploads, customsOf, stampRounds, customsStepsFor } = require('./forwarder-upload-routes');
 const { sendEmail: defaultSend } = require('./email-send');
 const { preapprovePortalAddresses: defaultPreapprove } = require('./portal-access');
 const { readForwarderEvidence: defaultEvidence } = require('./payment-notices');
@@ -620,6 +620,8 @@ function registerForwarderContainerRoutes(app, deps) {
             if (e instanceof Fail) return res.status(e.status).json({ error: e.error, code: e.code, ...(e.extra || {}) });
             if (e instanceof S.ShipmentError) return res.status(e.status).json({ error: e.message, code: e.code, ...(e.payload || {}) });
             if (e && e.errno === ER_NO_SUCH_TABLE) return res.status(503).json(NOT_MIGRATED);
+            // The answer's columns on a forwarder document (2026-12-01_31) are not on this server yet.
+            if (e && e.errno === 1054 && /review_status|decided_/i.test(String(e.sqlMessage || e.message || ''))) return res.status(503).json(NOT_MIGRATED);
             log.error(`[${label}]`, e);
             res.status(500).json({ error: 'An internal error occurred.' });
         }
@@ -734,6 +736,13 @@ function registerForwarderContainerRoutes(app, deps) {
             for (const a of FC.attachedOf(duties)) {
                 const mine = details.byForwarder.get(a.forwarderId) || noProposals;
                 const files = uploads.byForwarder.get(a.forwarderId) || noFiles();
+                // The customs entry's two steps (src/lib/customs-steps.js), for the company that
+                // handles the customs: where its draft and its submitted entry stand, from what
+                // it uploaded and from the papers our team added for it by hand. Null for any
+                // other, and where the portal's files cannot be read.
+                const papers = documents.filter(d => d.review && d.forwarderId === a.forwarderId);
+                const customs = a.duties.includes('customs') && !uploads.unavailable ? customsOf(files, papers) : null;
+                stampRounds(files, papers);
                 sections.push({
                     id: a.forwarderId,
                     name: nameOf(a.forwarderId),
@@ -741,12 +750,14 @@ function registerForwarderContainerRoutes(app, deps) {
                     sources: a.sources,
                     visibility: { mode: 'full', why: null },
                     contacts: forwarder && forwarder.id === a.forwarderId ? contacts : await contactsOf(conn, a.forwarderId),
-                    asks: FC.containerAsks(held, a.duties),
+                    asks: FC.containerAsks(held, a.duties, customs),
+                    customs,
                     // The newest email sent to it about this container (the list is newest first).
                     lastNotice: noticeList.find(n => n.forwarderId === a.forwarderId) || null,
                     details: { proposal: mine.proposal, history: mine.history },
                     uploads: files,
-                    toReview: reviewOf(mine, files),
+                    // With the papers our team added for it that still wait for our answer.
+                    toReview: reviewOf(mine, files) + papers.filter(d => d.review === 'open').length,
                 });
             }
             // The fields from before 2026-11-24 describe the FREIGHT holder only, so a
@@ -1046,6 +1057,11 @@ function registerForwarderContainerRoutes(app, deps) {
 
             const held = heldOf(row);
             const kept = claimed.kept;
+            // Where that company's customs entry stands: the email asks only for what its two steps still wait for.
+            // Not read: it asks for the draft and the entry, as it always did.
+            const customs = !kept && claimed.duties.includes('customs')
+                ? await customsStepsFor(conn, id, claimed.forwarderId, env).catch((e) => { log.warn('[forwarder-notice] the customs steps were not read', { id, error: e.message }); return null; })
+                : null;
             const tpl = await getEmailTemplate(conn, kept ? FREIGHT_CLEARANCE_TEMPLATE_KEY : FREIGHT_CONTAINER_TEMPLATE_KEY);
             const vars = { forwarder: claimed.forwarderName, containerName: claimed.reference, bookingRef: claimed.bookingRef || '' };
             const finalSubject = ((typeof subject === 'string' && subject.trim())
@@ -1059,7 +1075,7 @@ function registerForwarderContainerRoutes(app, deps) {
                 bodyHtml: inner + (kept
                     ? F.clearanceBlockHtml({ containerName: claimed.reference, filename: kept.filename, url: FC.containerUrl(portalBase, id), registerUrl: poPortalEmail.registerUrl(portalBase) })
                     : F.containerBlockHtml({
-                        containerName: claimed.reference, bookingRef: claimed.bookingRef, asks: FC.containerAsks(held, claimed.duties),
+                        containerName: claimed.reference, bookingRef: claimed.bookingRef, asks: FC.containerAsks(held, claimed.duties, customs),
                         url: FC.containerUrl(portalBase, id), registerUrl: poPortalEmail.registerUrl(portalBase),
                     })),
             });
