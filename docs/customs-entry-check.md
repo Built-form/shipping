@@ -47,19 +47,47 @@ Each has a `status` (`ok`, `differs`, `partial`: only part could be checked, `no
 2. **`live`**, when no sheet was sent: the same rows built now, by ShipLine's own rules (`clearanceInstructions.ts`): the container's lines (not `_FQC`, not `SCHEDULED` / `PO_SENT` / `DESTROYED` / `REPACKAGED`), JFPRO's commodity code, category and net carton weight, the supplier's country, JFPRO's Import (UK) duty for that code and country, and the supplier's packing list for cartons and weights where one was read. Values are units × our order price. Freight is not compared.
 3. **`none`**: the container has no lines.
 
+## When a report starts (2026-11-30; `src/services/customs-entry-runs.js`)
+
+| Started by | When |
+|---|---|
+| **The upload itself** | a forwarder's `customs_draft` or `customs_entry` passes the portal's virus scan: the Lambda `jportal-customs-check-<env>` (below). Nobody has to open anything |
+| The FORWARDER tab | it opens, or a customs paper comes, is decided or is kept (`{ missing: true }`): what the first missed, and our team's own papers |
+| An accept | the accepted upload still wants a report |
+| A person | "Check", "Check again" or "Check a PDF" |
+
+**A document wants a report** when it never had one, or its newest failed `FILE_REFUSED` (the virus scan had not cleared the file). No other failure is tried again by itself.
+
+**Never two.** Every start is one transaction: the shipment's row is locked first, the documents and reports are read again, then the `processing` row and its audit row are inserted. A second start waits, then finds the first's row. It is a row lock, not `GET_LOCK`, which would pin the RDS Proxy's connection. The bucket is never asked, and the AI never runs, under the lock.
+
+**The virus scan** (`src/lib/portal-scan.js`):
+
+- A start nobody clicked waits until the portal's file can be read: its tag is not a refusal **and** the bucket allows the read. Until then no row is made, and `missing` counts the file in `waitingForScan`. Where the portal's gate is off, a file with no result yet is given 10 minutes; an older one was never scanned, and is read.
+- **A file the scan blocked is never read**, whoever asks and whether or not the gate is on. Its report is `failed`, `FILE_SCAN_FAILED`, with why. A later clean result starts a new one.
+- With the gate **off**, a person's click can still read a file before its scan has a result, as View can.
+
+**The Lambda** (`src/handlers/customs-upload-check.js`, `src/services/customs-entry-upload.js`; `customsUploadCheck` in `serverless.yml`) runs on GuardDuty's result for anything under `files/fwd/` in the portal's bucket. It reads the upload the key names and leaves it alone unless it is a customs draft or entry, not withdrawn, and that key is its file. The result can come just before the portal marks the row sent, so a row not sent yet is read 8 times, 3 seconds apart; one still not sent is left to the tab. A database fault is thrown and Lambda runs the event once more. 840 s (under the 15 minutes after which a run is shown as cut short), concurrency 2, alarm `jportal-customs-check-<env>-errors`. It never loads `orders.js`. It needs no portal change, migration or new permission.
+
+**A report is a picture of its moment.** One made at upload can be older than a bill of lading or invoice that came since. ShipLine shows when it was made, with "Check again".
+
+## In ShipLine
+
+- **FORWARDER tab**: beside View, Send back and Approve / Accept on each customs upload, the verdict (or CHECKING…, CHECK FAILED, NOT CHECKED), when it was made, Report and Check again. The Customs check block below shows the same reading for every customs document (`CustomsChecks.tsx` `useCustomsChecks`; rules in `customsCheckRules.ts`). While a report is being made it is read every 5 s; while one has yet to start, every 15 s, asking again each minute, 10 times at most.
+- **Freight > FROM FORWARDERS**: the verdict on each customs draft or entry.
+- **A report never stops a decision**: Approve and Send back work whatever it says, while it runs and when it fails. Its findings are never put in the send-back note (they can hold our prices and our own record's faults). Forwarders see none of it.
+
 ## Routes (staff sign-in; `src/services/customs-entry-routes.js`)
 
 | Route | Answer |
 |---|---|
-| `GET /api/v1/shipments/:id/customs-checks` | `{ shipmentId, documents: [{ key, source: 'upload' \| 'document' \| 'staff', uploadId, documentId, kind, filename, reference, forwarderName, state: 'waiting' \| 'filed' \| 'sent_back' \| 'ours', at, runs, check }], unchecked }`. `check` is the document's newest report in short, or null |
-| `POST /api/v1/shipments/:id/customs-checks` | body `{ uploadId }`, `{ documentId }`, `{ checkId }` (run again), `{ missing: true }` (every document never checked, at most 4 a call) or `{ filename, dataBase64, kind? }` (a file of our own, 4 MB). `202 { started: [check], alreadyRunning: [check] }` |
+| `GET /api/v1/shipments/:id/customs-checks` | `{ shipmentId, documents: [{ key, source: 'upload' \| 'document' \| 'staff', uploadId, documentId, kind, filename, reference, forwarderName, state: 'waiting' \| 'filed' \| 'sent_back' \| 'ours', at, runs, check }], unchecked }`. `check` is the document's newest report in short, or null; `unchecked` is how many documents want a report (above) |
+| `POST /api/v1/shipments/:id/customs-checks` | body `{ uploadId }`, `{ documentId }`, `{ checkId }` (run again), `{ missing: true }` (every document that wants a report and can be read, at most 4 a call) or `{ filename, dataBase64, kind? }` (a file of our own, 4 MB). `202 { started: [check], alreadyRunning: [check], waitingForScan }` |
 | `GET /api/v1/customs-checks/:id` | `{ check }` with `report` |
+| `GET /api/v1/forwarder-submissions` | a `customs_draft` or `customs_entry` row has `check`, its newest report in short, or null (`docs/forwarder-containers.md`) |
 
 A check in short: `{ id, shipmentId, source, uploadId, documentId, kind, filename, status: 'processing' | 'succeeded' | 'failed', verdict, headline, summary, mrn, basisKind, findingCount, error: { code, message } | null, requestedByEmail, createdAt, analyzedAt }`. A run left `processing` for 15 minutes is shown `failed` with `INTERRUPTED` and may be run again.
 
 The report: `{ verdict, verdicts: { numbers, ai }, headline, summary, findings: [{ severity: 'critical' | 'warning' | 'info', field, itemNo, entry, ours, explanation, effect }], reasons, notCompared, checks, byCode, groups, selfCheck, basis, container, document, items, rows, models }`.
-
-Accepting a forwarder's `customs_draft` or `customs_entry` upload starts its report when it has none. A report on an upload still waiting is asked for with `{ uploadId }` or `{ missing: true }`.
 
 Refusals: `404 NO_SUCH_SHIPMENT` · `404 NO_SUCH_DOCUMENT` · `400 BAD_FIELD` · `400 FILE_NOT_ITS_TYPE` · `413 FILE_TOO_LARGE` · `503 NOT_MIGRATED`.
 
@@ -77,8 +105,7 @@ Finds the container from the number the entry prints, reads the database `.env` 
 
 ## Not done
 
-- No ShipLine screen yet: the routes are not called by anything.
-- The routes and the kept run have not been run against a database: only the reading, the sums and the judgement have (through the command-line tool, on one CDS entry).
+- The start at upload (2026-11-30) has not been run on AWS: its rules are tested against a database and a bucket in memory (`tools/test-customs-entry-runs.js`). To check on TEST: the scan's result for a `files/fwd/` file reaches the Lambda, the locks hold on a real database, and one report is made.
 - A draft in a broker's own layout has not been tried: only a CDS print.
 - JFPRO's duty rates are what our team typed. Nothing here looks a code up in the UK tariff.
 - Freight is compared only when a clearance sheet holds the container's cost, and only against an addition of the same amount in dollars.

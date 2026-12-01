@@ -267,7 +267,7 @@ The routes that change ownership write those same rows, so each is serialised ag
 
 ### What waits, across containers
 
-- `GET /api/v1/forwarder-submissions` → `{ data, unavailable, canDecide }`: what waits for our team on a container that is still its forwarder's, newest first (200 at most). With `?status=all`: everything, each row saying `waiting`, `live` (false: a newer one replaced it), `theirs` (false: the container is no longer that forwarder's) and `actionable`.
+- `GET /api/v1/forwarder-submissions` → `{ data, unavailable, canDecide }`: what waits for our team on a container that is still its forwarder's, newest first (200 at most). With `?status=all`: everything, each row saying `waiting`, `live` (false: a newer one replaced it), `theirs` (false: the container is no longer that forwarder's) and `actionable`. A `customs_draft` or `customs_entry` row also has `check`: its newest AI report in short, or null (`docs/customs-entry-check.md`, 2026-11-30).
 - `GET /api/v1/forwarder-submissions/summary` → `{ toReview, unavailable }`: the count ShipLine adds to its Freight badge.
 
 A row: `{ kind: 'details', id, shipmentId, reference, mode, forwarderId, forwarderName, status, waiting, live, theirs, actionable, requested, byName, byEmail, at, decidedAt }`.
@@ -342,7 +342,7 @@ Invoices and loading photos are not here: they have their own uploads (the INVOI
 - **Where it is kept**: `forwarder-documents/`, which the portal's role may read.
 - **The same file twice** (kind, name and size, on that container) is `409 DUPLICATE_DOCUMENT` with `existingId`. This is asked before the file is put, and again under the shipment's row lock, so two presses file one.
 - **The row** has `forwarder_upload_id` NULL, which is what makes its `source` `staff` (else `portal`). `uploaded_by_email` and `accepted_by_email` are both whoever added it, so they (or an admin) can remove it (a bill of lading, any admin or standard user can), and a ShipLine build from before this shows it correctly. **There is no migration.**
-- **A customs paper's AI report** is started by the FORWARDER tab, as for any customs document that has never had one (`docs/customs-entry-check.md`). "Check a PDF" in Customs check is something else: it keeps its file for the report alone, and it is not one of the container's documents.
+- **A customs paper's AI report**, for one our team add here, is started by the FORWARDER tab (one a forwarder uploads starts by itself once its virus scan clears it: `docs/customs-entry-check.md`). "Check a PDF" in Customs check is something else: it keeps its file for the report alone, and it is not one of the container's documents.
 
 Other refusals: `400 BAD_FIELD` (`field`), `400 FILE_NOT_ITS_TYPE`, `413 FILE_TOO_LARGE`, `404 NO_SUCH_SHIPMENT`, `409 NO_SUCH_FORWARDER`, `409 NOT_UPLOADED`, `403 CANNOT_DECIDE`. The tab read says which kinds this person may add (`addableKinds`, empty for a role that may not decide, absent on an older backend), so ShipLine never calls a route that would answer 403. Audit: `shipment_forwarder_document` `create` with `source: 'staff'`.
 

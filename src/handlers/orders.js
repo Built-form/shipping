@@ -13079,7 +13079,6 @@ const customsEntryRoutes = registerCustomsEntryRoutes(app, {
     },
     s3,
     poBucket: PO_BUCKET,
-    recordAudit,
     log,
 });
 
