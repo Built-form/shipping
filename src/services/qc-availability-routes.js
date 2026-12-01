@@ -124,7 +124,7 @@ async function liveLinkOf(conn, visitId, party, now) {
 async function createOrReuseLink(conn, visit, party, opts = {}) {
     const {
         input = {}, reuse = false, userEmail = null, recordAudit = null,
-        portalUrl = portalUrlOf(), today = QV.chinaToday(), now = new Date(), via = null,
+        portalUrl = portalUrlOf(), now = new Date(), today = QV.chinaToday(now), via = null,
     } = opts;
     if (!portalUrl) {
         throw new AvailabilityFail(409, 'PORTAL_URL_UNSET', 'The supplier portal address (SUPPLIER_PORTAL_URL) is not configured, so availability links cannot be made.');

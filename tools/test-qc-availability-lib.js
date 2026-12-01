@@ -566,6 +566,33 @@ test('emailAvailabilityLink: preview creates nothing; send reuses or creates in 
     assert.equal(send.calls[send.calls.length - 1].sql, 'COMMIT');
 });
 
+test('emailAvailabilityLink (send): the window is checked on the China day of `now`, not the machine clock', async () => {
+    const send = async (now) => {
+        let inserted;
+        const conn = fakeConn((sql, params) => {
+            if (sql.startsWith('SELECT * FROM qc_visits')) return [[visit()]];
+            if (sql.startsWith('SELECT * FROM') && /party = ?/.test(sql)) return [[]];
+            if (sql.startsWith('SELECT id FROM')) return [[]];
+            if (sql.startsWith('INSERT')) { inserted = params; return [{ insertId: 12 }]; }
+            if (sql.startsWith('SELECT * FROM')) return [[link({ id: 12, token: inserted[0] })]];
+            return undefined;
+        });
+        try {
+            const out = await R.emailAvailabilityLink(conn, visit(), 'factory', {
+                create: true, to: ['li@example.com'], portalUrl: 'https://p.example.com', now: new Date(now),
+            });
+            return out.created;
+        } catch (e) {
+            assert.ok(e instanceof R.AvailabilityFail, String(e));
+            assert.equal(inserted, undefined, 'nothing inserted');
+            return [e.status, e.code, e.payload.field];
+        }
+    };
+    // The default window ends 2026-11-17; that day ends at 16:00 UTC in China.
+    assert.equal(await send('2026-11-17T15:59:59Z'), true);
+    assert.deepEqual(await send('2026-11-17T16:00:00Z'), [400, 'BAD_FIELD', 'windowEndDate']);
+});
+
 test('emailAvailabilityLink (send): TERMINAL / NO_DATE / NOT_FOUND are checked on the freshly locked row', async () => {
     const portalUrl = 'https://p.example.com';
     const run = async (fresh) => {
