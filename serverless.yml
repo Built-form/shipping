@@ -790,6 +790,41 @@ functions:
                 objectKey:
                   - prefix: 'ci/'
 
+  # ── Customs draft or entry a forwarder uploaded (supplier portal) ──
+  # Makes the AI report on it (docs/customs-entry-check.md) as soon as the
+  # portal's virus scan clears it, so it is there before staff approve it or
+  # send it back (src/services/customs-entry-upload.js). Same rule as ciCheck,
+  # on files/fwd/, but every forwarder's file comes here (photos, invoices,
+  # bills of lading): those are one read of the database and no more. Nothing
+  # else invokes it. 840 s is under customs-entry-runs.js STUCK_MINUTES (15
+  # min), so a run is dead before its row is shown as cut short; concurrency 2
+  # caps Gemini spend (nobody waits on it, and the FORWARDER tab starts what
+  # it missed); one async retry only helps a failure before the report's row
+  # is made. It reads files/fwd/* (and its tags) and PO_DOCS_BUCKET, which the
+  # shared role already may. Alarm: resources.
+  customsUploadCheck:
+    handler: src/handlers/customs-upload-check.handler
+    name: jportal-customs-check-${self:custom.envName}
+    timeout: 840
+    memorySize: 1024
+    reservedConcurrency: 2
+    maximumRetryAttempts: 1
+    events:
+      - eventBridge:
+          # Every result: a clean one makes the report, any other is recorded
+          # on it as FILE_SCAN_FAILED with the file unread.
+          pattern:
+            source:
+              - aws.guardduty
+            detail-type:
+              - GuardDuty Malware Protection Object Scan Result
+            detail:
+              s3ObjectDetails:
+                bucketName:
+                  - jportal-pi-uploads-${self:custom.envName}
+                objectKey:
+                  - prefix: 'files/fwd/'
+
   # ── Supplier confirmed a deposit arrived (supplier portal) ──
   # Invoked directly, async, by jportal with { purchaseOrderId } when a supplier ticks
   # "payment received" on a PO whose deposit staff recorded. Moves the PO's SCHEDULED /
@@ -1140,6 +1175,28 @@ resources:
         Dimensions:
           - Name: FunctionName
             Value: jportal-pl-refresh-${self:custom.envName}
+        Statistic: Sum
+        Period: 300
+        EvaluationPeriods: 1
+        Threshold: 0
+        ComparisonOperator: GreaterThanThreshold
+        TreatMissingData: notBreaching
+        AlarmActions: !If [HasAlertsTopic, ['${self:custom.alertsTopicArn}'], !Ref 'AWS::NoValue']
+
+    # ── Forwarder customs-document alarm (customsUploadCheck) ──
+    # Errors only, as for ciCheck below: what a run missed is started when the
+    # container's FORWARDER tab opens. Errors > 0: a database fault before the
+    # report's row was made, or a crash or timeout.
+    CustomsUploadCheckErrorsAlarm:
+      Type: AWS::CloudWatch::Alarm
+      Properties:
+        AlarmName: jportal-customs-check-${self:custom.envName}-errors
+        AlarmDescription: The check of a forwarder's customs document (customsUploadCheck) threw or timed out. Check its log group.
+        Namespace: AWS/Lambda
+        MetricName: Errors
+        Dimensions:
+          - Name: FunctionName
+            Value: jportal-customs-check-${self:custom.envName}
         Statistic: Sum
         Period: 300
         EvaluationPeriods: 1
