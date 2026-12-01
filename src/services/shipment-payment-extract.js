@@ -1125,7 +1125,7 @@ async function matchInvoiceToPo({ doc, extract, check, context, supplierName, ju
     const index = buildRefIndex(mine);
     const namedPos = [...(extract.poRefs || []), ...(extract.lines || []).map(l => l && l.poRef)]
         .map(ref => (ref ? matchPoRef(ref, index) : null)).filter(Boolean).map(po => po.poNumber);
-    const judged = await judge(PM.descriptionPairs(check), { models: [GEMINI_MODEL_DEFAULT, FALLBACK_MODEL] });
+    const judged = await judge(PM.descriptionPairs(check));
     return PM.buildPoMatch({ check, judged, namedPos });
 }
 

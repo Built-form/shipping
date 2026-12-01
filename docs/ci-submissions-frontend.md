@@ -156,7 +156,7 @@ rows' `group_supplier_ids`), `pending`, `total`, `oldestSubmittedAt`. Pending fi
   after import (`docs/invoice-po-match.md`). Pending rows only (409 `NOT_SUBMITTED`).
 - `reason` when `poMatch` is null: `no_reading`, `no_goods` (the supplier has none there), `qc`
   (it bills QC units only), `not_invoice` (read as something else).
-- May call Gemini, so it can take up to about 25 s: load it apart from the preview.
+- May call Gemini, so it can take up to about 28 s: load it apart from the preview.
 
 `POST /api/v1/ci-submissions/:id/import` — body
 `{ rowVersion, kind?, shipmentId | shipmentReference, supplierName?, note?, force? }`

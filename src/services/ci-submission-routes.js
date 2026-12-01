@@ -73,9 +73,9 @@ const { sameSupplier, loadInvoiceContext, checkInvoice } = require('./shipment-p
 const { rememberingJudge } = require('./invoice-description-judge');
 
 const FILE_URL_SECONDS = 15 * 60;
-// The review waits for the PO check, and the HTTP API gives up at 30 s: the
-// model's share of that.
-const PO_MATCH_MODEL_MS = 20 * 1000;
+// The review waits for the PO check, and the HTTP API gives up at 30 s. The
+// rest takes under 0.2 s, plus about 1.6 s on a cold start (2026-12-01).
+const PO_MATCH_MODEL_MS = 26 * 1000;
 // A staff re-read runs after the response, in this API Lambda: well inside
 // its timeout, and above the reader's own retries.
 const RECHECK_RUN_MS = 280 * 1000;

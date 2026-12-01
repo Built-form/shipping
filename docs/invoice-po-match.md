@@ -58,8 +58,9 @@ invoice still waiting in the supplier portal's review, against the shipment pick
 shows the result under "Does it match the PO" (`CiSubmissionsView.tsx`), warns in Import and starts
 the Reject note with the differences. It saves nothing, holds nothing and is not a decision: Import
 stays allowed, and the invoice is **read and checked again** after it. That read can differ: this one
-was made without the PO's lines. The model gets 20 s in all, and clear answers are remembered in the
-Lambda's memory.
+was made without the PO's lines. The models get 26 s in all (Gemini Pro, low thinking, priority tier; Flash, too
+slow for this, only if Pro fails early), and clear answers are remembered in the Lambda's memory. The
+check after import asks the same models in the same order, with retries and no time limit.
 
 ## Decisions
 

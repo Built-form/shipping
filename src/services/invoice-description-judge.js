@@ -11,6 +11,14 @@ const { withGeminiRetry } = require('../lib/gemini-retry');
 
 const VERDICTS = ['same', 'different', 'unsure'];
 
+// Pro first, unlike the document reads. Timed 2026-12-01 with low thinking at
+// the priority tier: Pro took 7 s for 8 pairs and 12 s for 24; Flash took
+// 20-62 s for 8 pairs (12-66 s at the standard tier), longer than the portal
+// review can wait. The verdicts were the same. Both models take LOW.
+const JUDGE_MODELS = ['gemini-3.1-pro-preview', 'gemini-3.8-flash'];
+const THINKING_LEVEL = 'LOW';
+const GEMINI_TIER = 'priority';
+
 const SYSTEM_INSTRUCTION = `You check descriptions of goods for a UK medical-supplies importer. A supplier's commercial invoice must describe the goods that were ordered on our purchase order (PO).
 
 You are given pairs. In each, poDescription is the product on our PO line and invoiceDescription is how the invoice describes the goods billed for that line. Judge each pair on its own:
@@ -63,18 +71,19 @@ function answersOf(parsed, pairs) {
  * Judges the pairs that need it. Never throws: the invoice's read must not
  * fail because of it. → Map(id → { verdict, reason }), or null when no model answered.
  * `timeoutMs`: someone is waiting for the answer. One attempt per model, all
- * of them inside it.
+ * of them inside it. A model may use all the time left: the next one is for
+ * when it fails early (a 503, say), not for when it is slow.
  */
-async function judgeDescriptions(pairs, { models, timeoutMs = null }) {
+async function judgeDescriptions(pairs, { models = JUDGE_MODELS, timeoutMs = null } = {}) {
     const ask = pairs.filter(p => p.needsModel);
     if (!ask.length) return new Map();
     const input = ask.map(p => ({ id: p.id, poDescription: p.poDescription, invoiceDescription: p.invoiceDescription }));
     const deadline = timeoutMs == null ? null : Date.now() + timeoutMs;
-    for (const [i, model] of models.entries()) {
+    for (const model of models) {
         const left = deadline == null ? null : deadline - Date.now();
         if (left !== null && left < 1000) break;
-        // The first model leaves the next one time to answer.
-        const abortSignal = left === null ? null : AbortSignal.timeout(i < models.length - 1 ? Math.round(left * 0.6) : left);
+        const abortSignal = left === null ? null : AbortSignal.timeout(left);
+        const startedAt = Date.now();
         try {
             const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
             const response = await withGeminiRetry(`invoice-description-judge(${model})`, () => ai.models.generateContent({
@@ -83,14 +92,16 @@ async function judgeDescriptions(pairs, { models, timeoutMs = null }) {
                 config: {
                     systemInstruction: SYSTEM_INSTRUCTION, temperature: 0,
                     responseMimeType: 'application/json', responseSchema: RESPONSE_SCHEMA,
+                    thinkingConfig: { thinkingLevel: THINKING_LEVEL }, serviceTier: GEMINI_TIER,
                     ...(abortSignal ? { abortSignal } : {}),
                 },
             }), abortSignal ? 1 : 3);
             const parsed = JSON.parse(response?.text || '');
             if (!Array.isArray(parsed?.results)) throw new Error('no results in the answer');
+            log.info('[invoice-description-judge] answered', { model, pairs: ask.length, ms: Date.now() - startedAt });
             return answersOf(parsed, ask);
         } catch (e) {
-            log.warn('[invoice-description-judge] model failed', { model, error: String((e && e.message) || e).slice(0, 160) });
+            log.warn('[invoice-description-judge] model failed', { model, pairs: ask.length, ms: Date.now() - startedAt, error: String((e && e.message) || e).slice(0, 160) });
         }
     }
     return null;
