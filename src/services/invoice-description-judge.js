@@ -62,12 +62,19 @@ function answersOf(parsed, pairs) {
 /**
  * Judges the pairs that need it. Never throws: the invoice's read must not
  * fail because of it. → Map(id → { verdict, reason }), or null when no model answered.
+ * `timeoutMs`: someone is waiting for the answer. One attempt per model, all
+ * of them inside it.
  */
-async function judgeDescriptions(pairs, { models }) {
+async function judgeDescriptions(pairs, { models, timeoutMs = null }) {
     const ask = pairs.filter(p => p.needsModel);
     if (!ask.length) return new Map();
     const input = ask.map(p => ({ id: p.id, poDescription: p.poDescription, invoiceDescription: p.invoiceDescription }));
-    for (const model of models) {
+    const deadline = timeoutMs == null ? null : Date.now() + timeoutMs;
+    for (const [i, model] of models.entries()) {
+        const left = deadline == null ? null : deadline - Date.now();
+        if (left !== null && left < 1000) break;
+        // The first model leaves the next one time to answer.
+        const abortSignal = left === null ? null : AbortSignal.timeout(i < models.length - 1 ? Math.round(left * 0.6) : left);
         try {
             const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
             const response = await withGeminiRetry(`invoice-description-judge(${model})`, () => ai.models.generateContent({
@@ -76,8 +83,9 @@ async function judgeDescriptions(pairs, { models }) {
                 config: {
                     systemInstruction: SYSTEM_INSTRUCTION, temperature: 0,
                     responseMimeType: 'application/json', responseSchema: RESPONSE_SCHEMA,
+                    ...(abortSignal ? { abortSignal } : {}),
                 },
-            }), 3);
+            }), abortSignal ? 1 : 3);
             const parsed = JSON.parse(response?.text || '');
             if (!Array.isArray(parsed?.results)) throw new Error('no results in the answer');
             return answersOf(parsed, ask);
@@ -88,4 +96,31 @@ async function judgeDescriptions(pairs, { models }) {
     return null;
 }
 
-module.exports = { judgeDescriptions, answersOf, SYSTEM_INSTRUCTION, RESPONSE_SCHEMA };
+/**
+ * A judge that remembers what it was told about a pair of descriptions (in
+ * this Lambda's memory), so looking at another shipment and back does not ask
+ * again. "unsure" and no answer are not remembered.
+ */
+function rememberingJudge(judge = judgeDescriptions, { max = 500 } = {}) {
+    const known = new Map();
+    const keyOf = p => JSON.stringify([p.poDescription, p.invoiceDescription]);
+    return async (pairs, opts) => {
+        const needed = pairs.filter(p => p.needsModel);
+        const out = new Map();
+        for (const p of needed) if (known.has(keyOf(p))) out.set(p.id, known.get(keyOf(p)));
+        const ask = needed.filter(p => !out.has(p.id));
+        if (!ask.length) return out;
+        const answers = await judge(ask, opts);
+        if (answers === null) return null;
+        for (const p of ask) {
+            const a = answers.get(p.id);
+            if (!a) continue;
+            out.set(p.id, a);
+            if (a.verdict !== 'unsure') known.set(keyOf(p), a);
+        }
+        while (known.size > max) known.delete(known.keys().next().value);
+        return out;
+    };
+}
+
+module.exports = { judgeDescriptions, rememberingJudge, answersOf, SYSTEM_INSTRUCTION, RESPONSE_SCHEMA };

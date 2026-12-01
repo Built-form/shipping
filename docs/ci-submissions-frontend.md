@@ -150,6 +150,14 @@ rows' `group_supplier_ids`), `pending`, `total`, `oldestSubmittedAt`. Pending fi
   who is on board, `inGroup` marking the uploader's own names.
 - No Gemini call; 404 `SHIPMENT_NOT_FOUND`, 409 `MERGED { mergedIntoId }` (preview the survivor).
 
+`GET /api/v1/ci-submissions/:id/po-match?shipmentId=61 | ?shipmentReference=324 [&supplierName=…]`
+→ `{ shipmentId, supplierName, poMatch: { verdict, issues } | null, reason }`
+- The invoice's descriptions and quantities against the PO lines on that shipment, by the rules used
+  after import (`docs/invoice-po-match.md`). Pending rows only (409 `NOT_SUBMITTED`).
+- `reason` when `poMatch` is null: `no_reading`, `no_goods` (the supplier has none there), `qc`
+  (it bills QC units only), `not_invoice` (read as something else).
+- May call Gemini, so it can take up to about 25 s: load it apart from the preview.
+
 `POST /api/v1/ci-submissions/:id/import` — body
 `{ rowVersion, kind?, shipmentId | shipmentReference, supplierName?, note?, force? }`
 - `kind`: `commercial` (default) or `qc`. A QC invoice names **no** shipment (400 `BAD_FIELD` if it

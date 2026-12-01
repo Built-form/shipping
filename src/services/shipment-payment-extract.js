@@ -1129,6 +1129,35 @@ async function matchInvoiceToPo({ doc, extract, check, context, supplierName, ju
     return PM.buildPoMatch({ check, judged, namedPos });
 }
 
+/** A shipment as an invoice filed on it for `supplierName` is checked
+ *  against: its goods, and the supplier's QC units on any of its POs (an
+ *  invoice here may bill them). Null when the shipment is gone. */
+async function loadInvoiceContext(conn, shipmentId, supplierName) {
+    const context = await loadShipmentContext(conn, shipmentId);
+    if (context && supplierName) {
+        const key = supplierKey(supplierName);
+        context.qcLines = (await loadQcLines(conn)).filter(l => l.supplierKey === key || sameSupplier(l.supplier, supplierName));
+    }
+    return context;
+}
+
+/** What an invoice says against what we hold: line by line, then against the
+ *  PO. Used by the read of a filed invoice and by the review of one a supplier
+ *  sent on the portal (ci-submission-routes.js), so both say the same. May
+ *  call the model: hold no connection. → { check, poMatch }, each may be null */
+async function checkInvoice({ doc, extract, context, supplierName, judge }) {
+    // Line by line against what is in the box, for an invoice with a box —
+    // a proforma (read as a deposit invoice: "PI & PL", "30 % deposit, 70 %
+    // balance") uploaded on a container prices the same goods, so it is
+    // checked too — and against the supplier's QC units for a QC invoice
+    // on the supplier alone. A remittance proves a payment and is applied
+    // by an operator (Record payment), never by the reader.
+    const check = shouldCheck({ documentKind: extract.documentKind, hasShipment: doc.shipment_id != null, qcUpload: !!context.qcUpload, repackaged: !!context.repackaged })
+        ? compareInvoiceToContainer({ extract, context, supplierName })
+        : null;
+    return { check, poMatch: await matchInvoiceToPo({ doc, extract, check, context, supplierName, judge }) };
+}
+
 /** Read one uploaded document and write what it says. Owns its own
  *  connections: the pool has a single one, so none is held across the model
  *  call. Never throws — a failure is recorded on the document row. */
@@ -1163,13 +1192,8 @@ async function runShipmentPaymentExtraction(pool, { documentId, userEmail = null
                     context.qcLines = (await loadQcLines(conn)).filter(l => l.supplierKey === key || sameSupplier(l.supplier, doc.supplier_name));
                 }
             } else {
-                context = await loadShipmentContext(conn, doc.shipment_id);
+                context = await loadInvoiceContext(conn, doc.shipment_id, doc.supplier_name);
                 memberPos = await loadMemberPurchaseOrders(conn, doc.shipment_id);
-                // The supplier's QC units on any of its POs: an invoice here may bill them.
-                if (context && doc.supplier_name) {
-                    const key = supplierKey(doc.supplier_name);
-                    context.qcLines = (await loadQcLines(conn)).filter(l => l.supplierKey === key || sameSupplier(l.supplier, doc.supplier_name));
-                }
             }
         } finally {
             conn.release();
@@ -1206,16 +1230,7 @@ async function runShipmentPaymentExtraction(pool, { documentId, userEmail = null
         // against — the name the page groups by — not the spelling printed on
         // the letterhead ("SUZHOU SUNMED CO.,LTD." would open a row of its own).
         supplierName = (doc.supplier_name || extract.supplierName || '').trim().slice(0, 255);
-        // Line by line against what is in the box, for an invoice with a box —
-        // a proforma (read as a deposit invoice: "PI & PL", "30 % deposit, 70 %
-        // balance") uploaded on a container prices the same goods, so it is
-        // checked too — and against the supplier's QC units for a QC invoice
-        // on the supplier alone. A remittance proves a payment and is applied
-        // by an operator (Record payment), never by the reader.
-        check = shouldCheck({ documentKind: extract.documentKind, hasShipment: doc.shipment_id != null, qcUpload: !!context.qcUpload, repackaged })
-            ? compareInvoiceToContainer({ extract, context, supplierName })
-            : null;
-        poMatch = await matchInvoiceToPo({ doc, extract, check, context, supplierName });
+        ({ check, poMatch } = await checkInvoice({ doc, extract, context, supplierName }));
     } catch (e) {
         log.error('[shipment-payment-extract] check failed', { documentId, error: e.message });
         await finishFailed(pool, documentId, 'CHECK_FAILED', e.message, userEmail);
@@ -1325,6 +1340,8 @@ module.exports = {
     shouldCheck,
     noPaymentReason,
     matchInvoiceToPo,
+    loadInvoiceContext,
+    checkInvoice,
     readDocument,
     runShipmentPaymentExtraction,
 };

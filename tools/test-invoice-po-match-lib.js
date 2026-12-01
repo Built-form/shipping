@@ -9,7 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const L = require('../src/lib/invoice-po-match');
 const { compareInvoiceToContainer, matchInvoiceToPo } = require('../src/services/shipment-payment-extract');
-const { answersOf } = require('../src/services/invoice-description-judge');
+const { answersOf, rememberingJudge } = require('../src/services/invoice-description-judge');
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const SUPPLIER = 'Suzhou Sunmed Co., Ltd';
@@ -73,6 +73,25 @@ test('the PO side is the name the PO prints, not our internal one (container 316
     assert.equal((await match([line('Silver wire hanger, 50 pcs')], { context, answers: new Map([['0.0', { verdict: 'same', reason: null }]]) })).verdict, 'match');
     const coded = { ...CONTEXT, purchaseOrders: [po(286, [{ jfCode: 'HW0482', productName: 'MH-SILVNOTCH-50', quantity: 1362, unitPrice: 2.02 }])] };
     assert.equal((await match([line('MH-SILVNOTCH-50')], { context: coded })).verdict, 'match');
+});
+
+test('the review before import asks the model once per pair, and again when it had no clear answer', async () => {
+    const asked = [];
+    let verdict = 'unsure';
+    const judge = rememberingJudge(async (pairs) => {
+        asked.push(pairs.map(p => p.id));
+        return verdict === null ? null : new Map(pairs.map(p => [p.id, { verdict, reason: null }]));
+    });
+    const pair = (id, invoiceDescription) => ({ id, poDescription: 'Gloves', invoiceDescription, needsModel: true });
+    assert.equal((await judge([pair('0.0', 'Nitrile gloves')], {})).get('0.0').verdict, 'unsure');
+    verdict = null;
+    assert.equal(await judge([pair('0.0', 'Nitrile gloves')], {}), null);
+    verdict = 'different';
+    await judge([pair('0.0', 'Nitrile gloves')], {});
+    // Another shipment numbers its lines differently: the same words are not asked again.
+    const again = await judge([pair('3.0', 'Nitrile gloves'), pair('4.0', 'Vinyl gloves')], {});
+    assert.equal(again.get('3.0').verdict, 'different');
+    assert.deepEqual(asked, [['0.0'], ['0.0'], ['0.0'], ['4.0']]);
 });
 
 test('what could not be compared is never a pass', async () => {

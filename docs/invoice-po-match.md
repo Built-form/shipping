@@ -51,6 +51,16 @@ invoice is read again ("Read it again").
 `verdict`: `match` (no issues), `unverified` (only the last row's kinds), else `inconsistent`.
 Prices and totals are not part of it: the invoice's `check` still shows those.
 
+## Before import: the portal's review
+
+`GET /api/v1/ci-submissions/:id/po-match?shipmentId=…` runs the same check (`checkInvoice`) on an
+invoice still waiting in the supplier portal's review, against the shipment picked there. ShipLine
+shows the result under "Does it match the PO" (`CiSubmissionsView.tsx`), warns in Import and starts
+the Reject note with the differences. It saves nothing, holds nothing and is not a decision: Import
+stays allowed, and the invoice is **read and checked again** after it. That read can differ: this one
+was made without the PO's lines. The model gets 20 s in all, and clear answers are remembered in the
+Lambda's memory.
+
 ## Decisions
 
 Every document in the API carries `poMatch`, or null:

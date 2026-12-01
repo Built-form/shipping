@@ -69,9 +69,13 @@ const { recordAuditStrict } = require('../lib/audit');
 const PL = require('./pl-results');
 const SP = require('./shipment-payments');
 const C = require('./ci-check');
-const { sameSupplier } = require('./shipment-payment-extract');
+const { sameSupplier, loadInvoiceContext, checkInvoice } = require('./shipment-payment-extract');
+const { rememberingJudge } = require('./invoice-description-judge');
 
 const FILE_URL_SECONDS = 15 * 60;
+// The review waits for the PO check, and the HTTP API gives up at 30 s: the
+// model's share of that.
+const PO_MATCH_MODEL_MS = 20 * 1000;
 // A staff re-read runs after the response, in this API Lambda: well inside
 // its timeout, and above the reader's own retries.
 const RECHECK_RUN_MS = 280 * 1000;
@@ -151,6 +155,7 @@ function registerCiSubmissionRoutes(app, deps) {
     const {
         withConnection, pool, ready, s3, poBucket, publicS3Url,
         shipmentPaymentDocumentRowToJson, runShipmentPaymentExtraction, log,
+        judge = rememberingJudge(),
     } = deps;
 
     const refuse = (res, r) => res.status(r.status).json({ error: r.error, code: r.code, ...(r.extra || {}) });
@@ -577,6 +582,63 @@ function registerCiSubmissionRoutes(app, deps) {
             res.json(out);
         } catch (error) {
             log.error('[GET /ci-submissions/:id/preview]', error);
+            res.status(500).json({ error: 'An internal error occurred.' });
+        }
+    });
+
+    // GET /api/v1/ci-submissions/:id/po-match?shipmentId= | ?shipmentReference= [&supplierName=]
+    // The reading against the PO lines on one shipment: the description of the
+    // goods and the quantity, by the rules the invoice is checked with after
+    // import (docs/invoice-po-match.md), filed under the name Import would use.
+    // Saves nothing and decides nothing: the invoice is read and checked again
+    // after import. May call Gemini (descriptions only), with no connection
+    // held; with no answer in time the issue is descriptions_unchecked.
+    // 200 { shipmentId, supplierName, poMatch: { verdict, issues } | null, reason }
+    // reason, when poMatch is null: no_reading | no_goods | qc | not_invoice
+    // 400 BAD_FIELD · 404 NOT_FOUND | SHIPMENT_NOT_FOUND
+    // 409 NOT_SUBMITTED | MERGED · 422 SUPPLIER_NOT_FOUND
+    app.get('/api/v1/ci-submissions/:id(\\d+)/po-match', async (req, res) => {
+        try {
+            const id = Number(req.params.id);
+            const choice = L.parseShipmentChoice(req.query || {});
+            if (choice.error) return refuse(res, { status: 400, code: 'BAD_FIELD', error: choice.error });
+            const wanted = typeof req.query.supplierName === 'string' && req.query.supplierName.trim() ? req.query.supplierName.trim().slice(0, 255) : null;
+            const found = await withConnection(async (conn) => {
+                const row = await readRow(conn, id);
+                if (!row) return { fail: notFound(id) };
+                if (row.status !== 'submitted') return { fail: stateRefusal(row, id, Number(row.row_version)) };
+                const group = await PL.portalGroup(conn, row);
+                if (PL.groupGone(group)) return { fail: SUPPLIER_NOT_FOUND(row) };
+                const r = await resolveShipment(conn, choice.value, { requireBooked: false });
+                if (r.fail) return r;
+                const shipmentId = Number(r.shipment.id);
+                const suppliers = suppliersOnShipment(r.memberPos, group.names);
+                const on = wanted
+                    ? suppliers.find(s => SP.supplierKey(s.supplierName) === SP.supplierKey(wanted))
+                    : suppliers.find(s => s.inGroup);
+                const supplierName = on ? on.supplierName : null;
+                const extract = usableExtract(row);
+                if (!extract || !supplierName) return { shipmentId, supplierName, reason: extract ? 'no_goods' : 'no_reading' };
+                const context = await loadInvoiceContext(conn, shipmentId, supplierName);
+                if (!context) return { fail: { status: 404, code: 'SHIPMENT_NOT_FOUND', error: 'Shipment not found.' } };
+                return { shipmentId, supplierName, extract, context };
+            });
+            if (found.fail) return refuse(res, found.fail);
+            const { shipmentId, supplierName, extract, context } = found;
+            if (found.reason) return res.json({ shipmentId, supplierName, poMatch: null, reason: found.reason });
+
+            // The row Import would make, as far as the check reads it.
+            const { check, poMatch } = await checkInvoice({
+                doc: { shipment_id: shipmentId, doc_kind: 'balance_invoice' }, extract, context, supplierName,
+                judge: (pairs, opts) => judge(pairs, { ...opts, timeoutMs: PO_MATCH_MODEL_MS }),
+            });
+            res.json({
+                shipmentId, supplierName,
+                poMatch: poMatch ? { verdict: poMatch.verdict, issues: poMatch.issues } : null,
+                reason: poMatch ? null : !check ? 'not_invoice' : check.invoiceKind === 'qc' ? 'qc' : 'no_goods',
+            });
+        } catch (error) {
+            log.error('[GET /ci-submissions/:id/po-match]', error);
             res.status(500).json({ error: 'An internal error occurred.' });
         }
     });
