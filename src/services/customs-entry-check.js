@@ -826,7 +826,8 @@ async function runCustomsEntryCheck(pool, { id, fetchFile, deadline = null } = {
     try { bytes = await fetchFile(row); }
     catch (e) {
         log.warn('[customs-entry-check] file not read', { id, error: e.message });
-        return fail(e.code === 'FILE_REFUSED' ? 'FILE_REFUSED' : 'FILE_UNAVAILABLE', e.message);
+        // The portal's virus scan: not cleared yet (tried again by itself), or blocked (never read).
+        return fail(['FILE_REFUSED', 'FILE_SCAN_FAILED'].includes(e.code) ? e.code : 'FILE_UNAVAILABLE', e.message);
     }
 
     let read;

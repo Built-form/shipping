@@ -66,6 +66,7 @@ const { escapeHtml, wrapEmail } = require('../lib/email-layout');
 const { FREIGHT_CONTAINER_TEMPLATE_KEY, FREIGHT_CLEARANCE_TEMPLATE_KEY } = require('../lib/email-template-defaults');
 const sync = require('./shipment-sync');
 const { readUploads, readDocuments, listUploads, customsOf, stampRounds, customsStepsFor } = require('./forwarder-upload-routes');
+const { newestChecks, KINDS: CUSTOMS_KINDS } = require('./customs-entry-runs');
 const { sendEmail: defaultSend } = require('./email-send');
 const { preapprovePortalAddresses: defaultPreapprove } = require('./portal-access');
 const { readForwarderEvidence: defaultEvidence } = require('./payment-notices');
@@ -888,7 +889,14 @@ function registerForwarderContainerRoutes(app, deps) {
     }));
 
     app.get('/api/v1/forwarder-submissions', route('GET /forwarder-submissions', async (req, res) => {
-        const out = await withConnection(conn => listSubmissions(conn, req.query.status === 'all'));
+        // A customs draft or entry comes with its newest AI report in short (docs/customs-entry-check.md),
+        // or null. Not asked for by the badge above, which only counts.
+        const out = await withConnection(async (conn) => {
+            const listed = await listSubmissions(conn, req.query.status === 'all');
+            const isCustoms = d => CUSTOMS_KINDS.includes(d.kind);
+            const checks = await newestChecks(conn, listed.data.filter(isCustoms).map(d => d.id));
+            return { ...listed, data: listed.data.map(d => (isCustoms(d) ? { ...d, check: checks.get(d.id) || null } : d)) };
+        });
         res.json({ ...out, canDecide: FC.mayDecide(req.userType) });
     }));
 

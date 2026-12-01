@@ -1243,6 +1243,33 @@ test('list: with status=all, files that were decided or are no longer theirs are
     assert.match(asked.db.asked.find(a => /forwarder_uploads u LEFT JOIN/.test(a.sql)).sql, /WHERE u\.upload_status = 'sent' ORDER BY u\.id DESC LIMIT 200$/);
 });
 
+test('list: a customs draft or entry comes with its newest report in short, or none; nothing else does, and the badge asks for none (2026-11-30)', async () => {
+    const DOES_CUSTOMS = { forwarder_id: 3, forwarder_name: 'DCG', does_freight: 0, does_customs: 1 };
+    const files = [
+        FILE_ROW({ id: 92, kind: 'customs_entry', ...DOES_CUSTOMS }), FILE_ROW({ id: 91, kind: 'customs_draft', ...DOES_CUSTOMS }), FILE_ROW({ id: 90, kind: 'bill_of_lading' }),
+    ];
+    const report = {
+        id: 7, shipment_id: 1214, source: 'upload', forwarder_upload_id: 91, kind: 'customs_draft', filename: 'd.pdf', status: 'succeeded', verdict: 'differences', stuck: 0,
+        s3_key: 'files/fwd/91/x.pdf', analyzed_at_iso: '2026-11-30T17:05:00Z',
+    };
+    const checksRule = answer => [/FROM customs_entry_checks c WHERE c\.id IN \(SELECT MAX/, () => (answer instanceof Error ? answer : [answer])];
+    const t = build([checksRule([report]), fileListRule(files), ...listRules([LISTED()])]);
+    const r = await t.call(LIST);
+    const by = Object.fromEntries(r.body.data.map(d => [`${d.kind}-${d.id}`, d]));
+    assert.equal(by['customs_entry-92'].check, null);
+    assert.deepEqual([by['customs_draft-91'].check.id, by['customs_draft-91'].check.verdict, by['customs_draft-91'].check.analyzedAt], [7, 'differences', '2026-11-30T17:05:00Z']);
+    assert.equal(JSON.stringify(r.body).includes('files/fwd'), false, 'never a storage key');
+    assert.equal('check' in by['bill_of_lading-90'], false);
+    assert.equal('check' in by['details-51'], false);
+    assert.deepEqual(t.db.asked.find(a => /customs_entry_checks/.test(a.sql)).params, [[92, 91]]);
+    // The badge only counts: it asks for no report (one asked for here would be unscripted, a 500).
+    assert.deepEqual((await build([fileListRule(files), ...listRules([])]).call(SUMMARY)).body, { toReview: 3, unavailable: false });
+    // A server without the reports' table still lists.
+    const missing = Object.assign(err(1146), { sqlMessage: 'Table \'jfa.customs_entry_checks\' doesn\'t exist' });
+    const bare = await build([checksRule(missing), fileListRule(files), ...listRules([])]).call(LIST);
+    assert.deepEqual([bare.status, bare.body.data.map(d => d.check)], [200, [null, null, undefined]]);
+});
+
 test('list: where the portal\'s uploads table is missing, nothing is listed and that is said', async () => {
     const r = await build([fileListRule(err(1146)), ...listRules([LISTED()])]).call(LIST);
     assert.deepEqual(r, { status: 200, body: { data: [], unavailable: true, canDecide: true } });
