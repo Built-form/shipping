@@ -38,6 +38,7 @@ const PAPER_TABLES = [
     { table: 'packing_list_sign_offs', count: 'packingSignOffs', live: '' },
     { table: 'packing_approvals', count: 'packingApprovals', live: ' AND withdrawn_at IS NULL' },
     { table: 'container_photos', count: 'photos', live: ' AND deleted_at IS NULL' },
+    { table: 'container_customs_signoffs', count: 'customsSignoffs', live: ' AND deleted_at IS NULL' },
 ];
 const COUNT_KEYS = [...MONEY_TABLES.map(t => t.count), 'signOffs', 'assignees', 'dueDates', ...PAPER_TABLES.map(t => t.count)];
 

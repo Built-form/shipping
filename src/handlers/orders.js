@@ -63,6 +63,7 @@ const shipmentSync = require('../services/shipment-sync');
 const { registerShipmentRoutes } = require('../services/shipment-routes');
 const { registerPackingListRoutes } = require('../services/packing-list-routes');
 const { registerContainerPhotoRoutes } = require('../services/container-photo-routes');
+const { registerCustomsSignoffRoutes } = require('../services/customs-signoff-routes');
 const { registerQcVisitRoutes } = require('../services/qc-visit-routes');
 const { registerQcKitRoutes } = require('../services/qc-kit-routes');
 const { registerQcVisitCommsRoutes } = require('../services/qc-visit-comms-routes');
@@ -12810,6 +12811,16 @@ registerContainerPhotoRoutes(app, {
     withConnection,
     s3,
     poBucket: PO_BUCKET,
+    recordAudit,
+    auditLogSchemaReady,
+    log,
+});
+
+// ── Customs sign-off (/api/v1/customs-signoffs) ──────────────────────────
+// Every document ticked + a name typed per booked container; until then
+// ShipLine shows a customs-officer icon on the card.
+registerCustomsSignoffRoutes(app, {
+    withConnection,
     recordAudit,
     auditLogSchemaReady,
     log,
