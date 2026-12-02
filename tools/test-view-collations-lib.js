@@ -332,6 +332,42 @@ test('2026-11-26_10: portal_forwarder_documents_v names every kind collation-saf
     }
 });
 
+// ── forwarders' invoices among a container's papers (2026-12-02_50) ──────────
+
+test('2026-12-02_50: portal_forwarder_documents_v of 2026-11-26_10 with a forwarder column and a sixth kind, forwarder_invoice', () => {
+    const [old] = splitSql(readMigration('2026-11-26_10_portal_forwarder_documents_view.sql'));
+    const [view, ...rest] = splitSql(readMigration('2026-12-02_50_portal_forwarder_invoices_view.sql'));
+    assert.deepEqual(rest, []);
+    const sql = flat(view);
+    // The five branches of before, word for word, each with a forwarder column that is NULL.
+    let o = flat(old);
+    o = swap(o, 'd.created_at AS filed_at FROM', 'd.created_at AS filed_at, NULL AS forwarder_id FROM', 1);
+    o = swap(o, 't.created_at FROM', 't.created_at, NULL FROM', 1);
+    o = swap(o, 'pl.created_at FROM', 'pl.created_at, NULL FROM', 2);
+    o = swap(o, 'i.created_at FROM', 'i.created_at, NULL FROM', 1);
+    assert.ok(sql.startsWith(`${o} UNION ALL `), 'the old view, then one more branch');
+    const branches = sql.split(' UNION ALL ');
+    assert.equal(branches.length, 6);
+    const kinds = branches.map(b => (b.match(/CONVERT\('([a-z_]+)' USING utf8mb4\)/) || [])[1]);
+    assert.deepEqual(kinds, ['bill_of_lading', 'telex_release', 'packing_list', 'packing_list', 'commercial_invoice', 'forwarder_invoice']);
+    assert.equal(/,\s*'[a-z_]+'\s*(AS\s+\w+\s*)?,/.test(sql), false);
+    const inv = branches[5];
+    // A forwarder's invoice: a live balance invoice on a shipment, never a proof or a QC invoice.
+    for (const cond of ["i.doc_kind = 'balance_invoice'", 'i.shipment_id IS NOT NULL', 'i.deleted_at IS NULL']) assert.ok(inv.includes(cond), cond);
+    // Whose: the id it was filed with, else the id of a payment on that container under the
+    // same name, else the Forwarders list's name. Only a row with a forwarder is in it.
+    assert.ok(inv.includes('COALESCE(i.forwarder_id, (SELECT MIN(x.forwarder_id) FROM payment_extras x WHERE x.deleted_at IS NULL AND x.shipment_id = i.shipment_id AND x.forwarder_id IS NOT NULL AND TRIM(x.supplier_name) = TRIM(i.supplier_name)), (SELECT MIN(f.id) FROM forwarders f WHERE f.deleted_at IS NULL AND TRIM(f.name) = TRIM(i.supplier_name))) AS forwarder_id'));
+    assert.ok(inv.includes('WHERE v.forwarder_id IS NOT NULL'));
+    // One filed under a name with goods on board is a supplier's (commercial_invoice), unless
+    // it carries a forwarder's id: never in both lists.
+    assert.ok(inv.includes('AND (v.filed_with_id = 1 OR NOT EXISTS ( SELECT 1 FROM orders o'));
+    assert.ok(inv.includes('TRIM(o.supplier) = TRIM(v.supplier_name)'));
+    assert.equal(branches[4].includes('i.forwarder_id IS NULL'), true);
+    // A key, never an address; nobody's email; nothing read off the invoice.
+    for (const word of ['public_url', 'uploaded_by_email', 'accepted_by_email', 'extract_json', 'notes', 'amount']) assert.equal(inv.includes(word), false, word);
+    assert.ok(sql.startsWith('CREATE OR REPLACE SQL SECURITY DEFINER VIEW portal_forwarder_documents_v AS SELECT'));
+});
+
 test('2026-11-26_11: the grant is of that one view', () => {
     assert.deepEqual(require(path.join(MIGRATIONS_DIR, '2026-11-26_11_grant_portal_forwarder_documents_to_jportal.js')).VIEWS, ['portal_forwarder_documents_v']);
 });
