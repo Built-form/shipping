@@ -91,6 +91,8 @@ Removed rows (`deleted_at`) are left out wherever the table has that column.
 
 **An accepted upload is listed once, as the copy we filed.** If that copy is later removed, the upload does not come back, unless its own status changes. Undoing a packing list does change it: the portal's row goes back to `submitted`, so it is listed as waiting. Removing a telex release voids the portal's row, so the supplier's file is listed as a plain supplier file again.
 
+**The Notion archive is not a source of this list.** The old containers' papers copied from Notion have their own tables, their own request (`GET /api/v1/files/archive`) and their own link route, and the page puts the two together (`docs/notion-archive.md`). This list is built and weighed without them.
+
 Not here: JFPRO and Workflows documents, and three kinds of portal file this server may not read: help attachments, quote-request uploads and QC notice PDFs. TEST also has two tables that no code has ever used (`qc_product_kit_files`, `qc_visit_briefs`).
 
 ### The MRN, and what else a file can be found by

@@ -96,6 +96,7 @@ const { registerForwarderUploadRoutes } = require('../services/forwarder-upload-
 const { registerCustomsEntryRoutes } = require('../services/customs-entry-routes');
 // The Files page: every stored document in one list (docs/files.md).
 const { registerFileRoutes } = require('../services/file-routes');
+const { registerNotionArchiveRoutes } = require('../services/notion-archive-routes');
 const { loadSupplierPaymentTargets } = require('../services/supplier-payment-targets');
 const { registerUiHintRoutes } = require('../services/ui-hint-routes');
 const extrasLib = require('../lib/payment-extras');
@@ -13137,6 +13138,15 @@ registerForwarderUploadRoutes(app, {
 
 // Every document, with what it belongs to, and a link to open one
 // (docs/files.md). All it writes is who took a QC report in a ZIP.
+// Before the Files routes: their /files/:source/:id/link would take `notion`
+// for a source it does not know (docs/notion-archive.md).
+registerNotionArchiveRoutes(app, {
+    withConnection,
+    s3,
+    poBucket: PO_BUCKET,
+    log,
+});
+
 registerFileRoutes(app, {
     withConnection,
     ready: async () => {
