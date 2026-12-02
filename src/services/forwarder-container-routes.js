@@ -1071,17 +1071,21 @@ function registerForwarderContainerRoutes(app, deps) {
                 ? await customsStepsFor(conn, id, claimed.forwarderId, env).catch((e) => { log.warn('[forwarder-notice] the customs steps were not read', { id, error: e.message }); return null; })
                 : null;
             const tpl = await getEmailTemplate(conn, kept ? FREIGHT_CLEARANCE_TEMPLATE_KEY : FREIGHT_CONTAINER_TEMPLATE_KEY);
-            const vars = { forwarder: claimed.forwarderName, containerName: claimed.reference, bookingRef: claimed.bookingRef || '' };
+            // The clearance email names the container by its carrier number (ECN) once it has one, as
+            // the sheet itself is titled; our own number only until then (user, 2026-12-02). The
+            // container-details email keeps ours.
+            const containerName = kept ? CI.titleOf({ trackingRef: held.ecn, reference: claimed.reference }) : claimed.reference;
+            const vars = { forwarder: claimed.forwarderName, containerName, bookingRef: claimed.bookingRef || '' };
             const finalSubject = ((typeof subject === 'string' && subject.trim())
                 ? renderTemplate(subject.trim(), vars)
-                : (renderTemplate(tpl.subject, vars) || `Container ${claimed.reference} – ${kept ? 'clearance instructions' : 'details needed'}`))
+                : (renderTemplate(tpl.subject, vars) || `Container ${containerName} – ${kept ? 'clearance instructions' : 'details needed'}`))
                 .replace(/[\r\n]+/g, ' ').slice(0, 500);
             const escaped = Object.fromEntries(Object.entries(vars).map(([k, val]) => [k, escapeHtml(val)]));
             const inner = renderTemplate((typeof body === 'string' && body.trim()) ? body : tpl.bodyHtml, escaped);
             const html = wrapEmail({
                 title: finalSubject,
                 bodyHtml: inner + (kept
-                    ? F.clearanceBlockHtml({ containerName: claimed.reference, filename: kept.filename, url: FC.containerUrl(portalBase, id), registerUrl: poPortalEmail.registerUrl(portalBase) })
+                    ? F.clearanceBlockHtml({ containerName, filename: kept.filename, url: FC.containerUrl(portalBase, id), registerUrl: poPortalEmail.registerUrl(portalBase) })
                     : F.containerBlockHtml({
                         containerName: claimed.reference, bookingRef: claimed.bookingRef, asks: FC.containerAsks(held, claimed.duties, customs),
                         url: FC.containerUrl(portalBase, id), registerUrl: poPortalEmail.registerUrl(portalBase),

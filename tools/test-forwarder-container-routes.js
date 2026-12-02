@@ -1718,11 +1718,30 @@ test('clearance: goes to whoever handles the container\'s customs as a link to i
     assert.deepEqual(t.audits[0].after.clearance, { id: 5, version: 3, filename: 'Clearance Instructions - SEKU6400902.csv', rows: 2 });
 });
 
+test('clearance: the email names the container by its carrier number (ECN), never our own, once it has one', async () => {
+    // User, 2026-12-02: "clearance instructions email to use ECN instead of internal container number".
+    const t = build(clearanceRules(), { shipment: WITH_BROKER({ member_ext: 'seku6400902' }) });
+    await t.call(NOTICE, { body: { sendKey: KEY, clearance: SHEET() } });
+    assert.match(t.sent[0].subject, /SEKU6400902/);
+    assert.doesNotMatch(t.sent[0].subject, /\b339\b/);
+    assert.ok(!/Container[^<]{0,40}\b339\b/.test(t.sent[0].html), 'the container line under the text is the ECN');
+    assert.ok(t.sent[0].html.includes('SEKU6400902'));
+    // A subject typed in the dialog is sent as typed.
+    const typed = build(clearanceRules(), { shipment: WITH_BROKER({ member_ext: 'seku6400902' }) });
+    await typed.call(NOTICE, { body: { sendKey: KEY, clearance: SHEET(), subject: 'Customs for {containerName}' } });
+    assert.equal(typed.sent[0].subject, 'Customs for SEKU6400902');
+    // The container-details email (no sheet) is unchanged: our number, as before.
+    const details = build(clearanceRules(), { shipment: WITH_BROKER({ member_ext: 'seku6400902' }) });
+    await details.call(NOTICE, { body: { sendKey: KEY } });
+    if (details.sent[0]) assert.match(details.sent[0].subject, /\b339\b/);
+});
+
 test('clearance: a container with no carrier number yet is named by our own', async () => {
     const t = build(clearanceRules(), { shipment: WITH_BROKER() });
     await t.call(NOTICE, { body: { sendKey: KEY, clearance: SHEET() } });
     assert.equal(t.db.wrote(/INSERT INTO shipment_clearance_instructions/)[0].params[5], 'Clearance Instructions - 339.csv');
     assert.ok(t.sent[0].html.includes('Clearance Instructions - 339.csv'));
+    assert.match(t.sent[0].subject, /\b339\b/);
 });
 
 test('clearance: nobody handles the customs, or the company named does not: refused, nothing kept or sent', async () => {
