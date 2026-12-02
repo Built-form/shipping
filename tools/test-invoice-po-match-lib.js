@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const L = require('../src/lib/invoice-po-match');
 const { compareInvoiceToContainer, matchInvoiceToPo } = require('../src/services/shipment-payment-extract');
 const { answersOf, rememberingJudge } = require('../src/services/invoice-description-judge');
+const { storedJudge, StillComparing, keyOf } = require('../src/services/invoice-description-answers');
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const SUPPLIER = 'Suzhou Sunmed Co., Ltd';
@@ -92,6 +93,61 @@ test('the review before import asks the model once per pair, and again when it h
     const again = await judge([pair('3.0', 'Nitrile gloves'), pair('4.0', 'Vinyl gloves')], {});
     assert.equal(again.get('3.0').verdict, 'different');
     assert.deepEqual(asked, [['0.0'], ['0.0'], ['0.0'], ['4.0']]);
+});
+
+// invoice_description_answers in memory, for storedJudge's five statements.
+function answersDb(clock) {
+    const rows = new Map();
+    const conn = {
+        async query(sql, p) {
+            const t = clock.now;
+            if (/^INSERT IGNORE/.test(sql)) { if (!rows.has(p[0])) rows.set(p[0], { pair_key: p[0], status: 'pending', claim: p[1], started_at: t }); return [{}]; }
+            if (/SET claim = ?/.test(sql)) { for (const k of p[1]) { const r = rows.get(k); if (r && r.status === 'pending' && r.started_at < t - p[2] * 1000) Object.assign(r, { claim: p[0], started_at: t }); } return [{}]; }
+            if (/^SELECT/.test(sql)) return [p[0].map(k => rows.get(k)).filter(Boolean).map(r => ({ ...r }))];
+            if (/SET status = 'done'/.test(sql)) { const r = rows.get(p[3]); if (r && r.claim === p[4]) Object.assign(r, { status: 'done', verdict: p[0], reason: p[1], model: p[2] }); return [{}]; }
+            if (/^DELETE/.test(sql)) { const r = rows.get(p[0]); if (r && r.claim === p[1] && r.status === 'pending') rows.delete(p[0]); return [{}]; }
+            throw new Error('unexpected SQL ' + sql);
+        },
+    };
+    return { rows, withConnection: async fn => fn(conn) };
+}
+
+test('the review before import: answers are kept for every Lambda, and one being fetched is waited for', async () => {
+    const clock = { now: 0 };
+    const db = answersDb(clock);
+    const asked = [];
+    const model = verdict => async pairs => { asked.push(pairs.map(p => p.invoiceDescription)); return verdict === null ? null : new Map(pairs.map(p => [p.id, { verdict, reason: null, model: 'm' }])); };
+    const judgeWith = (fn, extra = {}) => storedJudge({ withConnection: db.withConnection, judge: fn, now: () => clock.now, sleep: async ms => { clock.now += ms; }, ...extra });
+    const pair = (id, invoiceDescription) => ({ id, poDescription: 'Gloves', invoiceDescription, needsModel: true });
+
+    // Asked once, then read from the table by any later ask, on any Lambda.
+    assert.equal((await judgeWith(model('different'))([pair('0.0', 'Vinyl gloves')])).get('0.0').verdict, 'different');
+    assert.equal((await judgeWith(model('same'))([pair('7.0', 'Vinyl gloves')])).get('7.0').verdict, 'different');
+    assert.deepEqual(asked, [['Vinyl gloves']]);
+
+    // Another request is fetching it: wait for it, or say "still comparing" when the wait runs out.
+    const key = keyOf(pair('x', 'Latex gloves'));
+    db.rows.set(key, { pair_key: key, status: 'pending', claim: 'other', started_at: clock.now });
+    await assert.rejects(judgeWith(model('same'))([pair('0.0', 'Latex gloves')], { waitMs: 5000 }), StillComparing);
+    const waiting = judgeWith(model('same'))([pair('0.0', 'Latex gloves')], { waitMs: 60000 });
+    Object.assign(db.rows.get(key), { status: 'done', verdict: 'unsure', reason: 'r' });
+    assert.equal((await waiting).get('0.0').verdict, 'unsure');
+    // A claim nobody finished is taken over once it is stale.
+    db.rows.set(key, { pair_key: key, status: 'pending', claim: 'dead', started_at: clock.now - 6 * 60 * 1000 });
+    assert.equal((await judgeWith(model('same'))([pair('0.0', 'Latex gloves')])).get('0.0').verdict, 'same');
+    assert.equal(asked.length, 2);
+
+    // No answer: null (nothing kept), and the next ask tries again.
+    assert.equal(await judgeWith(model(null))([pair('0.0', 'Nitrile gloves')]), null);
+    assert.equal((await judgeWith(model('same'))([pair('0.0', 'Nitrile gloves')])).get('0.0').verdict, 'same');
+    // A pair the model left out is not asked twice in one go.
+    const leaves = async pairs => { asked.push('leaves'); return new Map(); };
+    assert.equal((await judgeWith(leaves)([pair('0.0', 'Gauntlets')])).has('0.0'), false);
+    assert.equal(asked.filter(a => a === 'leaves').length, 1);
+
+    // Migration not applied yet: the model is asked directly.
+    const missing = storedJudge({ withConnection: async () => { const e = new Error('no table'); e.code = 'ER_NO_SUCH_TABLE'; throw e; }, judge: model('same') });
+    assert.equal((await missing([pair('0.0', 'Mittens')])).get('0.0').verdict, 'same');
 });
 
 test('what could not be compared is never a pass', async () => {

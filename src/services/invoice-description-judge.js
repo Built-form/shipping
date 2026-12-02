@@ -11,12 +11,20 @@ const { withGeminiRetry } = require('../lib/gemini-retry');
 
 const VERDICTS = ['same', 'different', 'unsure'];
 
-// Pro first, unlike the document reads. Timed 2026-12-01 with low thinking at
-// the priority tier: Pro took 7 s for 8 pairs and 12 s for 24; Flash took
-// 20-62 s for 8 pairs (12-66 s at the standard tier), longer than the portal
-// review can wait. The verdicts were the same. Both models take LOW.
-const JUDGE_MODELS = ['gemini-3.1-pro-preview', 'gemini-3.8-flash'];
-const THINKING_LEVEL = 'LOW';
+// One model, Flash at LOW thinking, at the priority tier: "the fast model
+// that is accurate enough", "just use one and use priority" (the user,
+// 2026-12-02). When it fails, the issue is descriptions_unchecked and the
+// review offers Try again. Compared on 262 real pairs
+// from live invoices plus 36 made-up ones, two runs each, all at the priority
+// tier: Flash LOW caught every difference (64/64), 6 false alarms in 520,
+// median 12.5 s, slowest 48 s; Pro LOW was faster (median 9 s) but passed
+// JF0235 (transparent plasters ordered, washproof invoiced) both times;
+// Flash MEDIUM caught all with 3 false alarms but a median of 19 s; Flash
+// HIGH a median of 42 s. Two models side by side only added false alarms.
+// A slow answer is fine: nothing cuts the model off (invoice-description-answers.js).
+const JUDGE_MODELS = [
+    { model: 'gemini-3.8-flash', thinkingLevel: 'LOW' },
+];
 const GEMINI_TIER = 'priority';
 
 const SYSTEM_INSTRUCTION = `You check descriptions of goods for a UK medical-supplies importer. A supplier's commercial invoice must describe the goods that were ordered on our purchase order (PO).
@@ -79,7 +87,7 @@ async function judgeDescriptions(pairs, { models = JUDGE_MODELS, timeoutMs = nul
     if (!ask.length) return new Map();
     const input = ask.map(p => ({ id: p.id, poDescription: p.poDescription, invoiceDescription: p.invoiceDescription }));
     const deadline = timeoutMs == null ? null : Date.now() + timeoutMs;
-    for (const model of models) {
+    for (const { model, thinkingLevel } of models) {
         const left = deadline == null ? null : deadline - Date.now();
         if (left !== null && left < 1000) break;
         const abortSignal = left === null ? null : AbortSignal.timeout(left);
@@ -92,14 +100,17 @@ async function judgeDescriptions(pairs, { models = JUDGE_MODELS, timeoutMs = nul
                 config: {
                     systemInstruction: SYSTEM_INSTRUCTION, temperature: 0,
                     responseMimeType: 'application/json', responseSchema: RESPONSE_SCHEMA,
-                    thinkingConfig: { thinkingLevel: THINKING_LEVEL }, serviceTier: GEMINI_TIER,
+                    thinkingConfig: { thinkingLevel }, serviceTier: GEMINI_TIER,
                     ...(abortSignal ? { abortSignal } : {}),
                 },
             }), abortSignal ? 1 : 3);
             const parsed = JSON.parse(response?.text || '');
             if (!Array.isArray(parsed?.results)) throw new Error('no results in the answer');
             log.info('[invoice-description-judge] answered', { model, pairs: ask.length, ms: Date.now() - startedAt });
-            return answersOf(parsed, ask);
+            const answers = answersOf(parsed, ask);
+            // Which model said it, for invoice_description_answers.
+            for (const a of answers.values()) a.model = model;
+            return answers;
         } catch (e) {
             log.warn('[invoice-description-judge] model failed', { model, pairs: ask.length, ms: Date.now() - startedAt, error: String((e && e.message) || e).slice(0, 160) });
         }
@@ -134,4 +145,4 @@ function rememberingJudge(judge = judgeDescriptions, { max = 500 } = {}) {
     };
 }
 
-module.exports = { judgeDescriptions, rememberingJudge, answersOf, SYSTEM_INSTRUCTION, RESPONSE_SCHEMA };
+module.exports = { judgeDescriptions, rememberingJudge, answersOf, SYSTEM_INSTRUCTION, RESPONSE_SCHEMA, JUDGE_MODELS };

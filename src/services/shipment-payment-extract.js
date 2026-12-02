@@ -31,6 +31,12 @@ const {
 const { readPlaceOf } = require('../lib/payment-documents');
 const PM = require('../lib/invoice-po-match');
 const { judgeDescriptions } = require('./invoice-description-judge');
+const { storedJudge } = require('./invoice-description-answers');
+// fn(conn) on one of the pool's connections, released after.
+const withPoolConnection = pool => async (fn) => {
+    const conn = await pool.getConnection();
+    try { return await fn(conn); } finally { conn.release(); }
+};
 const { EXTRA_KINDS, OTHER_CHARGES_SCHEMA } = require('../lib/payment-extras');
 
 // Flash reads the figures; the judging (lines vs the box, invoice vs what is
@@ -1230,7 +1236,9 @@ async function runShipmentPaymentExtraction(pool, { documentId, userEmail = null
         // against — the name the page groups by — not the spelling printed on
         // the letterhead ("SUZHOU SUNMED CO.,LTD." would open a row of its own).
         supplierName = (doc.supplier_name || extract.supplierName || '').trim().slice(0, 255);
-        ({ check, poMatch } = await checkInvoice({ doc, extract, context, supplierName }));
+        // The answers the portal's review got for the same words, or asked now
+        // and kept for it (invoice-description-answers.js).
+        ({ check, poMatch } = await checkInvoice({ doc, extract, context, supplierName, judge: storedJudge({ withConnection: withPoolConnection(pool), log }) }));
     } catch (e) {
         log.error('[shipment-payment-extract] check failed', { documentId, error: e.message });
         await finishFailed(pool, documentId, 'CHECK_FAILED', e.message, userEmail);

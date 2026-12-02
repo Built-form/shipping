@@ -70,12 +70,14 @@ const PL = require('./pl-results');
 const SP = require('./shipment-payments');
 const C = require('./ci-check');
 const { sameSupplier, loadInvoiceContext, checkInvoice } = require('./shipment-payment-extract');
-const { rememberingJudge } = require('./invoice-description-judge');
+const { storedJudge, StillComparing } = require('./invoice-description-answers');
 
 const FILE_URL_SECONDS = 15 * 60;
-// The review waits for the PO check, and the HTTP API gives up at 30 s. The
-// rest takes under 0.2 s, plus about 1.6 s on a cold start (2026-12-01).
-const PO_MATCH_MODEL_MS = 26 * 1000;
+// The HTTP API gives up at 30 s; the rest takes under 0.2 s, plus about 1.6 s on
+// a cold start (2026-12-01). By then the review answers "still comparing" (202)
+// and the model goes on: its answer is kept for the next ask
+// (invoice-description-answers.js, the user 2026-12-02).
+const PO_MATCH_ANSWER_MS = 25 * 1000;
 // A staff re-read runs after the response, in this API Lambda: well inside
 // its timeout, and above the reader's own retries.
 const RECHECK_RUN_MS = 280 * 1000;
@@ -155,7 +157,7 @@ function registerCiSubmissionRoutes(app, deps) {
     const {
         withConnection, pool, ready, s3, poBucket, publicS3Url,
         shipmentPaymentDocumentRowToJson, runShipmentPaymentExtraction, log,
-        judge = rememberingJudge(),
+        judge = storedJudge({ withConnection, log }),
     } = deps;
 
     const refuse = (res, r) => res.status(r.status).json({ error: r.error, code: r.code, ...(r.extra || {}) });
@@ -590,10 +592,12 @@ function registerCiSubmissionRoutes(app, deps) {
     // The reading against the PO lines on one shipment: the description of the
     // goods and the quantity, by the rules the invoice is checked with after
     // import (docs/invoice-po-match.md), filed under the name Import would use.
-    // Saves nothing and decides nothing: the invoice is read and checked again
-    // after import. May call Gemini (descriptions only), with no connection
-    // held; with no answer in time the issue is descriptions_unchecked.
+    // Decides nothing: the invoice is read and checked again after import. May
+    // call Gemini (descriptions only), with no connection held, never cut short:
+    // its answers are kept (invoice_description_answers) for every later ask.
     // 200 { shipmentId, supplierName, poMatch: { verdict, issues } | null, reason }
+    // 202 { shipmentId, supplierName, pending: true }: the AI is still answering
+    //     after 25 s; ask again in a few seconds.
     // reason, when poMatch is null: no_reading | no_goods | qc | not_invoice
     // 400 BAD_FIELD · 404 NOT_FOUND | SHIPMENT_NOT_FOUND
     // 409 NOT_SUBMITTED | MERGED · 422 SUPPLIER_NOT_FOUND
@@ -627,11 +631,28 @@ function registerCiSubmissionRoutes(app, deps) {
             const { shipmentId, supplierName, extract, context } = found;
             if (found.reason) return res.json({ shipmentId, supplierName, poMatch: null, reason: found.reason });
 
-            // The row Import would make, as far as the check reads it.
-            const { check, poMatch } = await checkInvoice({
+            // The row Import would make, as far as the check reads it. Answered
+            // within PO_MATCH_ANSWER_MS or not at all: then 202 "still comparing",
+            // while the model's answer is still being fetched (kept for the next
+            // ask) or another request is fetching it.
+            const work = checkInvoice({
                 doc: { shipment_id: shipmentId, doc_kind: 'balance_invoice' }, extract, context, supplierName,
-                judge: (pairs, opts) => judge(pairs, { ...opts, timeoutMs: PO_MATCH_MODEL_MS }),
-            });
+                judge: pairs => judge(pairs, { waitMs: PO_MATCH_ANSWER_MS - 1000 }),
+            }).then(value => ({ value }), error => ({ error }));
+            let timer;
+            const late = new Promise(resolve => { timer = setTimeout(() => resolve({ late: true }), PO_MATCH_ANSWER_MS); });
+            const first = await Promise.race([work, late]);
+            clearTimeout(timer);
+            if (first.late || first.error instanceof StillComparing) {
+                if (first.late) {
+                    // Keep the Lambda until this ask has its answer and has kept it.
+                    if (req.lambdaContext) req.lambdaContext.callbackWaitsForEmptyEventLoop = true;
+                    work.then(w => { if (w.error && !(w.error instanceof StillComparing)) log.warn('[ci-submissions/po-match] background answer failed', { id, error: w.error.message }); });
+                }
+                return res.status(202).json({ shipmentId, supplierName, pending: true, poMatch: null, reason: null });
+            }
+            if (first.error) throw first.error;
+            const { check, poMatch } = first.value;
             res.json({
                 shipmentId, supplierName,
                 poMatch: poMatch ? { verdict: poMatch.verdict, issues: poMatch.issues } : null,

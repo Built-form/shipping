@@ -58,9 +58,19 @@ invoice still waiting in the supplier portal's review, against the shipment pick
 shows the result under "Does it match the PO" (`CiSubmissionsView.tsx`), warns in Import and starts
 the Reject note with the differences. It saves nothing, holds nothing and is not a decision: Import
 stays allowed, and the invoice is **read and checked again** after it. That read can differ: this one
-was made without the PO's lines. The models get 26 s in all (Gemini Pro, low thinking, priority tier; Flash, too
-slow for this, only if Pro fails early), and clear answers are remembered in the Lambda's memory. The
-check after import asks the same models in the same order, with retries and no time limit.
+was made without the PO's lines.
+
+**The AI is never cut short** (the user, 2026-12-02). The HTTP API stops waiting at 30 s, but the Lambda
+carries on, so every answer is kept in `invoice_description_answers` (migration `2026-12-02_20`,
+`src/services/invoice-description-answers.js`), one row per pair of words, shared by every Lambda.
+After 25 s the review answers `202 { pending: true }` and ShipLine asks again every 3 s (for at most
+5 minutes); the next request reads the answer, or waits for the one on its way instead of asking the
+model again. A pair is claimed before the model is asked; a claim older than 5 minutes is taken over,
+and a failed ask removes its claims. The check after import reads and writes the same answers, so it
+says what the review said for the same words; changing the prompt, the models or the thinking level
+asks again. One model: Gemini 3.8 Flash at low thinking, at the
+priority tier, with no fallback (chosen 2026-12-02 on 298 pairs: Flash low caught every difference, Pro missed JF0235;
+`invoice-description-judge.js` has the numbers).
 
 ## Decisions
 
