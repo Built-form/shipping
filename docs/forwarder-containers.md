@@ -91,12 +91,20 @@ A fourth kind of file, `customs_draft` (PDF, PNG or JPEG; 15 MB), sent by the cu
 
 ### The customs entry itself
 
-A fifth kind, `customs_entry` (PDF, PNG or JPEG; 15 MB): the entry as customs took it, sent by the customs holder **with its MRN**. **It needs no draft before it** (some forwarders never send one), and our team accept it or send it back like any other file.
+A fifth kind, `customs_entry` (PDF, PNG or JPEG; 15 MB): the entry as customs took it, sent by the customs holder. **It needs no draft before it** (some forwarders never send one), and our team accept it or send it back like any other file.
 
-- **The MRN is required**: 18 characters after upper-casing and dropping spaces and hyphens, two digits, two letters, then fourteen letters or digits (`normMrn`, `mrnProblem`; the check character is not verified). The same rule and test vectors are in the portal.
-- **Where it travels.** The portal keeps it in the upload's `note`, the one text column of that row its login may write, so this needed **no portal migration and no new grant**: for this kind the note IS the MRN and nothing else (the page shows an MRN field in place of a note). The tab read gives it as the upload's `reference` (and `note: null`).
-- **On accept** it is written, in its one form, to `shipment_forwarder_documents.reference` (new, `2026-11-24_10`), and the document is listed with it. An entry whose note is not an MRN is refused before anything is copied: `409 BAD_REFERENCE` (`allowedNext: ['reject']`).
-- The container email asks the customs holder for both: the draft "if you send one", and the entry with its MRN.
+#### The MRN: read by the check, confirmed at approval (2026-12-02)
+
+Nobody types the MRN with the file any more: not the forwarder on the portal, not our team when they add a paper by hand.
+
+- **Read.** The check of a draft or an entry against our documents (`docs/customs-entry-check.md`) reads the MRN off the document: `customs_entry_checks.mrn`, in every check's short form as `mrn`.
+- **Confirmed.** Whoever approves the file confirms that reading, or corrects it. ShipLine's approval shows it in a field; the approval sends it as **`reference`** (`POST /forwarder-uploads/:id/accept`, `POST /forwarder-documents/:id/approve`).
+- **Kept.** What was confirmed is written, in its one form, to `shipment_forwarder_documents.reference`: on the document an upload is filed as, or on the added paper's own row. For a draft too.
+- **The shape**: 18 characters after upper-casing and dropping spaces and hyphens, two digits, two letters, then fourteen letters or digits (`normMrn`, `mrnProblem`; the check character is not verified).
+- **Owed for the submitted entry, not for a draft** (`approvalReference` in `src/lib/forwarder-containers.js`): an entry approved with none is `400 MRN_REQUIRED`; anything sent that is not an MRN is `400 BAD_MRN` (both `field: 'reference'`), before anything is copied. A draft may have none yet.
+- **From before this.** An entry sent while the portal still asked for its MRN has it in the upload's `note`; one our team added then has it on its row. An approval that sends no `reference` at all (a ShipLine from before this) keeps that one; `reference: ''` says the file has none.
+- **The tab read** gives an upload's `reference` as the MRN confirmed at its approval, else the one its forwarder typed (an entry's note that is not an MRN is given as its `note`).
+- The container email asks the customs holder for the draft "if you send one", and for the entry, with no MRN.
 
 ### The customs entry, in two steps (2026-12-01)
 
@@ -104,10 +112,12 @@ The two kinds above are the two steps of one thing, and all three apps now show 
 
 | Step | File | Our answer | Then |
 |---|---|---|---|
-| 1. Draft (optional) | `customs_draft` | **approved** (accept), or **declined** with a reason (reject) | declined: the forwarder corrects it and sends it again. Approved: they lodge the entry |
-| 2. Submitted entry | `customs_entry`, with its MRN. The first thing sent when no draft is | **approved** (accept), or **changes needed** with what to change (reject) | changes: the forwarder amends the entry and sends the amended one, until one is approved |
+| 1. Draft (optional) | `customs_draft` | **approved** (accept), or **declined** with a reason (reject) | declined: the forwarder corrects it and sends it again. Approved: they lodge the entry, **and nothing more is owed** |
+| 2. Submitted entry (optional once a draft is approved) | `customs_entry`. The first thing sent when no draft is | **approved** (accept), or **changes needed** with what to change (reject) | changes: the forwarder amends the entry and sends the amended one, until one is approved |
 
-Each file is checked against our documents when it arrives (`docs/customs-entry-check.md`), and the report is in front of the decision in ShipLine. It never bars one.
+Each file is checked against our documents when it arrives (`docs/customs-entry-check.md`), and the report is in front of the decision in ShipLine. It never bars one. The same check reads the file's MRN, which the approval confirms (above).
+
+**Once a draft is approved, the submitted entry is optional** (the user, 2026-12-02). `draft_approved` waits on nobody, the container email no longer asks for the entry, the answer's email says nothing more is needed, and the portal says the entry may still be sent. One sent all the same is checked and answered as before (and changes we then ask for are owed).
 
 **Nothing new is stored.** A step is read off that forwarder's uploads of its kind (`open` = with us, `received` = approved, `rejected` = declined / changes needed), by `src/lib/customs-steps.js` (`customsSteps`); the portal's page holds the same rule and test vectors (its `web/src/lib/customsSteps.ts`).
 
@@ -116,27 +126,28 @@ Each file is checked against our documents when it arrives (`docs/customs-entry-
 | `none` | nothing sent | `forwarder` |
 | `draft_checking` | a draft is with us | `us` |
 | `draft_declined` | we declined the draft; a corrected one is owed | `forwarder` |
-| `draft_approved` | the draft is approved; the submitted entry is owed | `forwarder` |
+| `draft_approved` | the draft is approved; the submitted entry is optional | `nobody` |
 | `entry_checking` | a submitted entry is with us | `us` |
 | `entry_changes` | we asked for changes; the amended entry is owed | `forwarder` |
 | `approved` | the submitted entry is approved | `nobody` |
 
 A step with anything still waiting is `checking`; otherwise it is what we answered its newest file. An entry outranks a draft; when both are answered the newer answer stands (a draft of the amendment may follow an entry we asked changes to).
 
-**The tab read** gives it per attached forwarder: `forwarders[].customs` = `{ stage, waitingOn, draft: { state, rounds, uploadId, open }, entry: { state, rounds, uploadId, reference } }` for the company that holds the customs duty, `null` for any other (and where the portal's files cannot be read). `draft.state` is `none | skipped | checking | declined | approved` (`skipped`: an entry came with no draft); `entry.state` is `none | checking | changes | approved`. Each customs upload also carries `round` (1 for the first of its kind that forwarder sent, 2 for the corrected or amended one).
+**The tab read** gives it per attached forwarder: `forwarders[].customs` = `{ stage, waitingOn, reference, draft: { state, rounds, uploadId, open, reference }, entry: { state, rounds, uploadId, reference, optional } }` for the company that holds the customs duty, `null` for any other (and where the portal's files cannot be read). `draft.state` is `none | skipped | checking | declined | approved` (`skipped`: an entry came with no draft); `entry.state` is `none | checking | changes | approved`; `entry.optional` is true while a draft is approved and no entry is owed. A step's `reference` is the MRN of the file it stands on; the top one is the entry's, else the draft's. Each customs upload also carries `round` (1 for the first of its kind that forwarder sent, 2 for the corrected or amended one).
 
-**The two decisions** are the same routes, with two things more for these two kinds:
+**The two decisions** are the same routes, with three things more for these two kinds:
 
 | Body | On | What |
 |---|---|---|
+| `reference` | accept | the file's MRN, as the person approving confirmed it (above). Owed for the submitted entry: `400 MRN_REQUIRED` \| `BAD_MRN` |
 | `note` | accept | a few words the forwarder reads beside "Approved" (up to 500 characters, optional), kept in the upload's `decided_note`. Ignored for any other kind. `400 NOTE_TOO_LONG` |
 | `notify: true` | accept, reject | our answer is also emailed to that forwarder's contacts: the answer, our note, what to do next, and the button to the container's page (template `freight_customs_answer`, seeded by `2026-12-01_30`) |
 
 Both answer `emailed`: `null` when no email was asked for, else `{ status: 'sent' | 'failed' | 'skipped', to, reason }`. The email goes **after** the decision is committed and never undoes it: a `failed` or `skipped` one (`NO_CONTACTS`, `PORTAL_URL_UNSET`, `NOT_THEIR_DUTY`: a file dismissed because its company no longer handles the customs is told to nobody) leaves the decision standing, and the forwarder reads it on the portal. A sent one is one more row of `freight_container_notices` (so the tab's "last emailed" says it) and an audit row (`answer_emailed` / `answer_email_failed` on the `forwarder_upload`). On a server with `PI_NOTIFY_REDIRECT_TO` set (test) it goes to that mailbox instead.
 
-**The container email** asks the customs holder only for what the two steps still wait for (`customsAsks`): the draft and the entry while nothing is sent or a draft was declined; the entry alone once a draft is approved; the **amended** entry (`customsEntryAmended`) after we asked for changes; nothing while something of theirs is with us, nor once the entry is approved.
+**The container email** asks the customs holder only for what the two steps still wait for (`customsAsks`): the draft and the entry while nothing is sent or a draft was declined; the **amended** entry (`customsEntryAmended`) after we asked for changes; nothing while something of theirs is with us, nor once the entry **or a draft** is approved.
 
-**On the portal** the forwarder sees the same two steps: one line saying where the whole thing stands, a draft card and a submitted-entry card. A draft is refused there once the entry itself is with us or approved (`409 CUSTOMS_DRAFT_CLOSED`); an entry is always taken, so an amended one can follow an approved one.
+**On the portal** the forwarder sees the same two steps: one line saying where the whole thing stands, a draft card and a submitted-entry card (which says it is optional once a draft is approved). No MRN is asked for. A draft is refused there once the entry itself is with us or approved (`409 CUSTOMS_DRAFT_CLOSED`); an entry is always taken, so an amended one can follow an approved one.
 
 #### A draft or entry the forwarder emailed us (2026-12-01)
 
@@ -144,7 +155,7 @@ A forwarder that emails its draft or its submitted entry is not asked to upload 
 
 - **Where its answer is kept.** An upload keeps our answer on its own row in the portal's schema; a paper added here has no upload, so it is kept on the document: `shipment_forwarder_documents.review_status` (`open` | `approved` | `returned`), `decided_note`, `decided_by_email`, `decided_at` (migration `2026-12-01_31`, additive and nullable). `review_status` NULL is "not a step": every bill of lading and other paper, a customs paper accepted from the portal, and **every paper added before this** (none is turned into a step).
 - **Adding one** sets `review_status = 'open'` for the two customs kinds; anything else is filed as before. Its report is started by the FORWARDER tab, as for any customs document.
-- **Answering one**: `POST /api/v1/forwarder-documents/:id/approve` `{ note?, notify? }` and `POST /api/v1/forwarder-documents/:id/return` `{ note, notify? }` → `{ ok, document, emailed }`, with the same notes, the same email and the same `emailed` as an upload's accept and reject. Under the row's lock, answered once. `403 CANNOT_DECIDE` · `404 NOT_FOUND` · `400 NOTE_REQUIRED` | `NOTE_TOO_LONG` · `409 NOT_A_STEP` (not a customs paper our team added, or one from before papers were steps) · `409 ALREADY_DECIDED`. Audit: `approve` / `return` on the `shipment_forwarder_document`.
+- **Answering one**: `POST /api/v1/forwarder-documents/:id/approve` `{ note?, notify?, reference? }` (`reference`: its MRN as confirmed, kept on its row; `400 MRN_REQUIRED` | `BAD_MRN`) and `POST /api/v1/forwarder-documents/:id/return` `{ note, notify? }` → `{ ok, document, emailed }`, with the same notes, the same email and the same `emailed` as an upload's accept and reject. Under the row's lock, answered once. `403 CANNOT_DECIDE` · `404 NOT_FOUND` · `400 NOTE_REQUIRED` | `NOTE_TOO_LONG` · `409 NOT_A_STEP` (not a customs paper our team added, or one from before papers were steps) · `409 ALREADY_DECIDED`. Audit: `approve` / `return` on the `shipment_forwarder_document`.
 - **A kept document** says it in the tab read: `review` (`open` | `approved` | `returned` | null), `decidedNote`, `decidedBy`, `decidedAt`, `round`.
 - **The steps** count it with the forwarder's uploads: `customsSteps` takes both, and the newer file is told by **when it came** (`at`), then by id, since the two have ids of their own. A step's `uploadId` / `documentId` names the file it stands on by where it is kept. A section's `toReview` counts the added papers that still wait. A paper added for a company that does not hold the customs duty is in no section's steps; ShipLine lists it apart, and it is answered all the same (no email goes: `NOT_THEIR_DUTY`).
 - **On the portal** the forwarder sees it in its step, marked as sent by email and added by our team, with our answer, and is no longer asked to upload it. The portal reads it through the definer view **`portal_forwarder_customs_papers_v`** (migration `2026-12-01_32`: one row per added paper that is a step, with the forwarder it is for and our answer, no storage key), granted to its login by `2026-12-01_33` (`SELECT` on that view alone; the user agreed on 2026-12-01).
@@ -161,7 +172,7 @@ A quote request has a **kind** (`docs/freight-quotes.md`, "A delivery request"):
 - The shipment read answers `deliveryBooking: { id, status, bookingRef, forwarderId, forwarder } | null` beside `booking` (which stays the freight booking). Two joins read the two bookings apart, so they never blend into one row.
 - A merge moves a loser's live booking only when no live booking of the survivor covers a duty it covers. A booking attached to the survivor at the same moment fails the **whole** merge (`409 RETRY`), nothing half-moved.
 
-New refusals, all `409`: `BAD_REFERENCE` (above), `NOT_THEIR_DUTY` (the forwarder holds something on the container, but not what `fields` or `kind` need; `allowedNext: ['reject']`) and `CLIENT_TOO_OLD` (rule 2; `allowedNext: ['reload']`).
+New refusals, all `409` (`BAD_REFERENCE`, for an entry sent with no valid MRN, was one of them until 2026-12-02: the MRN is now confirmed at approval, `400 MRN_REQUIRED` | `BAD_MRN` above): `NOT_THEIR_DUTY` (the forwarder holds something on the container, but not what `fields` or `kind` need; `allowedNext: ['reject']`) and `CLIENT_TOO_OLD` (rule 2; `allowedNext: ['reload']`).
 
 ### Rolling back (all user-triggered)
 
@@ -383,7 +394,7 @@ A forwarder often emails its papers instead of using the portal. On the FORWARDE
 |---|---|
 | `bill_of_lading` | **on the portal as soon as it is filed**, for every forwarder attached to the container: `portal_forwarder_documents_v` lists every live bill of lading, whoever filed it. ShipLine says so before it is added |
 | `customs_draft` | a draft customs entry. Never on the portal |
-| `customs_entry` | the entry itself. `reference` (its MRN) is **required**, as on the portal (`400 MRN_REQUIRED`), and kept in its one form. No draft is needed first. Never on the portal |
+| `customs_entry` | the entry itself. No MRN is asked for (2026-12-02): its check reads it and its approval confirms it. A `reference` sent all the same, with either customs kind, is kept in its one form until then (`400 BAD_MRN` when it is not an MRN). No draft is needed first. Never on the portal |
 | `other` | any other paper (an arrival notice, a delivery order). A forwarder cannot send this kind. Never on the portal |
 
 Invoices and loading photos are not here: they have their own uploads (the INVOICES and PHOTOS tabs).

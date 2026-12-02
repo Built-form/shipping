@@ -717,7 +717,8 @@ const ORIGINAL_KINDS = Object.freeze(['invoice', 'loading_photo', 'bill_of_ladin
 // With the DRAFT customs entry (2026-11-24): sent by whoever handles the container's customs, for our
 // team to approve or send back before it is lodged. 13 characters: the portal's kind column holds 16.
 // customs_draft: a draft entry, for us to approve or send back. customs_entry: the entry
-// itself, as customs took it, with its MRN. Neither needs the other.
+// itself, as customs took it. Neither needs the other: an entry may come with no draft, and
+// once a draft is approved the entry is optional (the user, 2026-12-02).
 const UPLOAD_KINDS = Object.freeze([...ORIGINAL_KINDS, 'customs_draft', 'customs_entry']);
 // The duty a kind of file belongs to. An invoice (null) is anyone's who holds a duty: each company bills its own part.
 const KIND_DUTY = Object.freeze({ invoice: null, loading_photo: 'freight', bill_of_lading: 'freight', customs_draft: 'customs', customs_entry: 'customs' });
@@ -751,14 +752,20 @@ const FILED_FOLDERS = Object.freeze({ invoice: 'shipment-payments', loading_phot
 
 // ── the MRN of a customs entry ───────────────────────────────────────────
 //
-// A customs entry is sent with its MRN (Movement Reference Number): 18
-// characters, two digits (the year), two letters (the country), then fourteen
-// letters or digits. The shape is checked, not the check character.
+// A customs entry has an MRN (Movement Reference Number): 18 characters, two
+// digits (the year), two letters (the country), then fourteen letters or
+// digits. The shape is checked, not the check character.
 //
-// The portal keeps it in the upload's `note`: the one text column of that row
-// its login may write, so no new column and no new grant there. For this kind
-// the note IS the MRN and nothing else; on accept it is written, in its one
-// form, to shipment_forwarder_documents.reference.
+// Nobody is asked to type it with the file (the user, 2026-12-02). The check of
+// a draft or an entry against our documents READS it off the document
+// (customs_entry_checks.mrn), and whoever APPROVES the file confirms that
+// reading, or corrects it: what they confirm is written, in its one form, to
+// shipment_forwarder_documents.reference (approvalReference below).
+//
+// Until then the portal asked the forwarder to type it, and kept it in the
+// upload's `note` (the one text column of that row its login may write). A
+// customs entry sent then still has it there, and it is read as the MRN the
+// forwarder typed; any other note of an entry is a note.
 
 /** An MRN as it is kept and compared: upper case, no spaces or hyphens. */
 const normMrn = v => String(v ?? '').toUpperCase().replace(/[\s-]+/g, '');
@@ -769,14 +776,32 @@ function mrnProblem(v) {
     return /^\d{2}[A-Z]{2}[A-Z0-9]{14}$/.test(mrn) ? null : 'shape';
 }
 /**
- * The reference number a file carries, for a kind that has one:
- * { reference } | { problem: 'missing' | 'shape' }; null for a kind with none
- * (its note is a note).
+ * The MRN a forwarder typed with a customs entry, when the portal still asked
+ * for one: { reference }, from the upload's note. Null for any other kind, and
+ * for an entry whose note is not an MRN (it is then a note, or nothing).
  */
 function uploadReference(row) {
     if (!row || row.kind !== 'customs_entry') return null;
-    const problem = mrnProblem(row.note);
-    return problem ? { problem } : { reference: normMrn(row.note) };
+    return mrnProblem(row.note) ? null : { reference: normMrn(row.note) };
+}
+/**
+ * The MRN an approved customs file is kept under (the user, 2026-12-02): what
+ * the person approving confirmed.
+ *   kind   the file's kind
+ *   given  what the approval sent as `reference`: the MRN as read by the check
+ *          and confirmed, or as corrected. undefined: the approval said nothing
+ *          of it (a ShipLine from before this). '' or null: it has none.
+ *   typed  an MRN already held for the file: typed by the forwarder on the
+ *          portal when it still asked, or by our team when they added the paper
+ * → { reference } (null: kept with none) | { problem: 'missing' | 'shape' }
+ * The submitted entry is kept under an MRN, so one is owed; a draft may not have
+ * one yet. Anything given must have the shape of one. Any other kind has none.
+ */
+function approvalReference({ kind, given, typed } = {}) {
+    if (kind !== 'customs_draft' && kind !== 'customs_entry') return { reference: null };
+    const said = given === undefined ? normMrn(typed) : normMrn(given);
+    if (!said) return kind === 'customs_entry' ? { problem: 'missing' } : { reference: null };
+    return mrnProblem(said) ? { problem: 'shape' } : { reference: said };
 }
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -917,6 +942,6 @@ module.exports = {
     normDelivery, deliveryDay, deliverySql, deliverySelect, heldDelivery, claimSnapshot,
     validDay, normEcn, ecnProblem, proposalOf, liveProposal, isWaiting, dutyRefusal, claimRefusal, heldDiff, orderProblem, datesInOrder,
     finishBaseline, finishRefusal, toReviewCount, cleanNote, noteProblem,
-    ORIGINAL_KINDS, UPLOAD_KINDS, KIND_DUTY, kindAllowed, clientKnowsKind, normMrn, mrnProblem, uploadReference, UPLOAD_RULES, uploadType, uploadFileRefusal, uploadReviewState, uploadGate, filingName, filingNameClash, filedKeyFor,
+    ORIGINAL_KINDS, UPLOAD_KINDS, KIND_DUTY, kindAllowed, clientKnowsKind, normMrn, mrnProblem, uploadReference, approvalReference, UPLOAD_RULES, uploadType, uploadFileRefusal, uploadReviewState, uploadGate, filingName, filingNameClash, filedKeyFor,
     DOCUMENT_TYPES, STAFF_DOCUMENT_KINDS, STAFF_DOCUMENT_MAX_BYTES, STAFF_INLINE_MAX_BYTES, staffKeyFor, isStaffKey,
 };

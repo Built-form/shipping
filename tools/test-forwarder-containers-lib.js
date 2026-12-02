@@ -918,9 +918,9 @@ test('uploads: where one stands for our team', () => {
 // ── the customs entry itself (2026-11-24): the final one, with its MRN ────
 //
 // Beside the draft (which some forwarders never send): the entry as customs
-// took it. It carries its MRN, typed with the file. The portal keeps that in
-// the upload's note (the one text column its login may write), so for this
-// kind the note IS the MRN and nothing else.
+// took it. Its MRN is typed by nobody with the file (2026-12-02): the check
+// reads it off the document and whoever approves the file confirms it. An
+// entry sent while the portal still asked for it has it in the upload's note.
 
 test('uploads: the customs entry is the customs duty\'s, a fifth kind, kept with the forwarder documents', () => {
     assert.equal(FC.KIND_DUTY.customs_entry, 'customs');
@@ -951,12 +951,42 @@ test('the MRN: 18 characters, two digits, two letters, fourteen letters or digit
     }
 });
 
-test('the reference a file carries: the MRN of a customs entry, from its note; no other kind has one', () => {
+test('the MRN a forwarder typed with a customs entry, when the portal still asked: its note, when that is one; no other kind has one', () => {
     assert.deepEqual(FC.uploadReference({ kind: 'customs_entry', note: ' 26gb1a2b3c4d5e6f7g ' }), { reference: '26GB1A2B3C4D5E6F7G' });
-    assert.deepEqual(FC.uploadReference({ kind: 'customs_entry', note: null }), { problem: 'missing' });
-    assert.deepEqual(FC.uploadReference({ kind: 'customs_entry', note: 'attached' }), { problem: 'shape' });
+    // 2026-12-02: an entry is sent with no MRN. A note that is not one is a note.
+    assert.equal(FC.uploadReference({ kind: 'customs_entry', note: null }), null);
+    assert.equal(FC.uploadReference({ kind: 'customs_entry', note: 'attached' }), null);
     // A note on any other kind is a note.
     for (const kind of ['invoice', 'loading_photo', 'bill_of_lading', 'customs_draft']) assert.equal(FC.uploadReference({ kind, note: '26GB1A2B3C4D5E6F7G' }), null, kind);
+    assert.equal(FC.uploadReference(null), null);
+});
+
+test('the MRN an approval keeps: what the person approving confirmed; owed for the submitted entry, not for a draft', () => {
+    const MRN = '26GB1A2B3C4D5E6F7G';
+    const OTHER = '26GB9Z8Y7X6W5V4U3T';
+    const of = (kind, given, typed) => FC.approvalReference({ kind, given, typed });
+    // Confirmed as read, or corrected: kept in its one form, over anything typed before.
+    assert.deepEqual(of('customs_entry', ' 26gb1a2b-3c4d5e6f7g '), { reference: MRN });
+    assert.deepEqual(of('customs_entry', OTHER, MRN), { reference: OTHER });
+    assert.deepEqual(of('customs_draft', MRN), { reference: MRN });
+    // The approval says nothing of it (a ShipLine from before this): what was typed stands.
+    assert.deepEqual(of('customs_entry', undefined, MRN), { reference: MRN });
+    assert.deepEqual(of('customs_draft', undefined, MRN), { reference: MRN });
+    // The entry is owed one; a draft may have none.
+    for (const none of [undefined, null, '', '  ']) {
+        assert.deepEqual(of('customs_entry', none), { problem: 'missing' }, String(none));
+        assert.deepEqual(of('customs_draft', none), { reference: null }, String(none));
+    }
+    // Said to have none, over one that was typed.
+    assert.deepEqual(of('customs_entry', '', MRN), { problem: 'missing' });
+    assert.deepEqual(of('customs_draft', null, MRN), { reference: null });
+    // Anything given must be one.
+    for (const kind of ['customs_entry', 'customs_draft']) {
+        for (const bad of ['see the file', '26GB1A2B3C4D5E6F7', 26]) assert.deepEqual(of(kind, bad), { problem: 'shape' }, `${kind} ${bad}`);
+    }
+    // No other kind has one, whatever is sent.
+    for (const kind of ['invoice', 'loading_photo', 'bill_of_lading', 'other', undefined]) assert.deepEqual(of(kind, MRN, MRN), { reference: null }, String(kind));
+    assert.deepEqual(FC.approvalReference(), { reference: null });
 });
 
 // ── the delivery leg through Freight quotes (2026-11-24) ─────────────────

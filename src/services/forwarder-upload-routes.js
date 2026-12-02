@@ -5,14 +5,20 @@
 // container's page of the supplier portal, and what our team do with each.
 //
 //   GET    /api/v1/forwarder-uploads/:id/file     a five-minute link to the file, in the portal's bucket
-//   POST   /api/v1/forwarder-uploads/:id/accept   { preset?, note?, notify? }  file it with the container
+//   POST   /api/v1/forwarder-uploads/:id/accept   { preset?, note?, notify?, reference? }  file it with the container
 //   POST   /api/v1/forwarder-uploads/:id/reject   { note, notify? }            send it back; the forwarder reads the note
 //
 // THE CUSTOMS ENTRY, IN TWO STEPS (the user, 2026-12-01; src/lib/customs-steps.js). A draft
 // entry (optional) is APPROVED (accept) or DECLINED with a reason (reject); the submitted
 // entry is APPROVED (accept) or sent back for CHANGES (reject), and the forwarder sends the
-// amended one until one is approved. The same two routes, with two things more for these
+// amended one until one is approved. Once a draft is approved the submitted entry is
+// optional (the user, 2026-12-02). The same two routes, with three things more for these
 // two kinds of file:
+//   reference  on an accept: the file's MRN, as the person approving CONFIRMED it. Nobody
+//           types it with the file (2026-12-02): the check reads it off the document, the
+//           page shows that reading, and it is confirmed or corrected here. Owed for the
+//           submitted entry (400 MRN_REQUIRED); a draft may have none. Kept on the filed
+//           document (FC.approvalReference).
 //   note    on an accept: a few words the forwarder reads beside "Approved" (optional)
 //   notify  true: the answer is also emailed to that forwarder's contacts, with our note and
 //           the button to the container's page. After the decision is committed, and never
@@ -28,7 +34,7 @@
 //   POST   /api/v1/shipments/:id/forwarder-documents
 //          { kind, forwarderId, filename, reference?, dataBase64 | s3Key }
 //   POST   /api/v1/forwarder-documents/upload-url  { filename, contentType }: for a file over 4 MB
-//   POST   /api/v1/forwarder-documents/:id/approve { note?, notify? }  a customs draft or entry our team
+//   POST   /api/v1/forwarder-documents/:id/approve { note?, notify?, reference? }  a customs draft or entry our team
 //   POST   /api/v1/forwarder-documents/:id/return  { note, notify? }   added: answered like an upload
 // Deciding and adding: admin and standard users (403 CANNOT_DECIDE otherwise; the tab's
 // read says `canDecide` first, and ShipLine never calls a route that would
@@ -118,7 +124,8 @@ const UPLOAD_REFUSAL_TEXT = Object.freeze({
     FILE_SIZE_CHANGED: 'The file is not the size the portal recorded. Send it back and ask for it again.',
     FILE_TOO_LARGE: 'The file is too large for its kind. Send it back.',
     FILE_CHANGED: 'The upload changed while it was being accepted. Reload and look again.',
-    BAD_REFERENCE: 'This customs entry came with no valid MRN (18 letters and digits), so it cannot be kept. Send it back.',
+    MRN_REQUIRED: 'Confirm this customs entry’s MRN to approve it: 18 letters and digits, as read off the document. If this page has no MRN field, reload ShipLine.',
+    BAD_MRN: 'That is not an MRN: 18 letters and digits, such as 26GB1A2B3C4D5E6F7G.',
     NO_FILING_NAME: 'This forwarder has no name to file an invoice under. Send it back, or fix the forwarder on the Forwarders list.',
     FILING_NAME_CLASH: 'The name this invoice would be filed under is that of a supplier with goods on this container, so it would be taken for theirs. Send it back, or upload it by hand in the INVOICES tab.',
     DUPLICATE_DOCUMENT: 'A file of this name and size is already on this shipment.',
@@ -149,12 +156,26 @@ const UPLOAD_COLUMNS = `u.id, u.shipment_id, u.container_ref, u.forwarder_id, u.
 // With whose it is: the portal's own view saying what that forwarder holds on the container now
 // (a full row: the freight holder's 'booking' / 'container', or since 2026-11-24 a delivery or
 // customs holder's 'duty'). `theirs` is then: it still holds the duty the file's kind belongs to.
+// `fd`: the document an accepted bill of lading or customs file was filed as (one at most:
+// forwarder_upload_id is unique there), for the MRN confirmed at its approval.
 const UPLOAD_FROM = jp => `FROM ${jp}.forwarder_uploads u
            LEFT JOIN portal_forwarder_containers_v c
                   ON c.shipment_id = u.shipment_id AND c.forwarder_id = u.forwarder_id AND c.link_source IN ('booking', 'container', 'duty')
-           LEFT JOIN forwarders f ON f.id = u.forwarder_id`;
+           LEFT JOIN forwarders f ON f.id = u.forwarder_id
+           LEFT JOIN shipment_forwarder_documents fd ON fd.forwarder_upload_id = u.id`;
 const UPLOAD_SELECT = jp => `SELECT ${UPLOAD_COLUMNS}, f.name AS forwarder_name, (c.shipment_id IS NOT NULL) AS theirs,
-        c.does_freight, c.does_delivery, c.does_customs ${UPLOAD_FROM(jp)}`;
+        c.does_freight, c.does_delivery, c.does_customs, fd.reference AS filed_reference ${UPLOAD_FROM(jp)}`;
+
+/**
+ * A customs file's MRN, as far as it is known: the one confirmed when it was approved (on the
+ * document it was filed as: `filed_reference`), else the one the forwarder typed with an entry
+ * when the portal still asked for it. Null for any other kind, and until one is confirmed.
+ */
+function referenceOf(row) {
+    if (!row || !CS.isCustomsKind(row.kind)) return null;
+    const typed = FC.uploadReference(row);
+    return row.filed_reference || (typed && typed.reference) || null;
+}
 
 const STATE_OF = Object.freeze({ open: 'open', received: 'received', rejected: 'rejected', withdrawn: 'withdrawn', not_sent: 'not_sent' });
 
@@ -165,9 +186,9 @@ const STATE_OF = Object.freeze({ open: 'open', received: 'received', rejected: '
 function uploadJson(row, held = FC.dutiesOfFlags(row)) {
     const state = STATE_OF[FC.uploadReviewState(row)];
     const theirs = FC.kindAllowed(row.kind, held);
-    // A customs entry's note is its MRN (the portal has one text column to write): shown as
-    // the file's reference. A value that is not an MRN stays readable as the note it is.
-    const ref = FC.uploadReference(row);
+    // A customs file's MRN: confirmed at its approval, else as the forwarder typed it when
+    // the portal still asked (an entry's note was then its MRN, and is not shown as a note).
+    const typed = FC.uploadReference(row);
     return {
         id: Number(row.id),
         kind: row.kind,
@@ -177,8 +198,8 @@ function uploadJson(row, held = FC.dutiesOfFlags(row)) {
         filename: row.filename,
         contentType: row.content_type || null,
         fileSize: Number(row.file_size),
-        note: ref && ref.reference ? null : (row.note || null),
-        reference: (ref && ref.reference) || null,
+        note: typed ? null : (row.note || null),
+        reference: referenceOf(row),
         byName: row.user_name || null,
         byEmail: row.user_email || null,
         sentAt: row.sent_at_iso || null,
@@ -290,8 +311,9 @@ function stampRounds(files, papers = []) {
 async function customsStepsFor(conn, shipmentId, forwarderId, env = process.env) {
     try {
         const [rows] = await conn.query(
-            `SELECT u.id, u.kind, u.note, u.upload_status, u.review_status, DATE_FORMAT(u.sent_at, ${ISO}) AS sent_at_iso
+            `SELECT u.id, u.kind, u.note, u.upload_status, u.review_status, DATE_FORMAT(u.sent_at, ${ISO}) AS sent_at_iso, fd.reference AS filed_reference
                FROM ${jportalSchema(env)}.forwarder_uploads u
+               LEFT JOIN shipment_forwarder_documents fd ON fd.forwarder_upload_id = u.id
               WHERE u.shipment_id = ? AND u.forwarder_id = ? AND u.kind IN (?) AND u.upload_status = 'sent'`,
             [shipmentId, forwarderId, CS.CUSTOMS_KINDS]
         );
@@ -331,7 +353,7 @@ const documentJson = (d, actor) => ({
     kind: d.kind,
     // Accepted from the portal, or added by our team (accepted_by_email is then who added it).
     source: d.forwarder_upload_id == null ? 'staff' : 'portal',
-    // A customs entry's MRN; null for every other kind.
+    // A customs draft's or entry's MRN, as confirmed when it was approved; null for every other kind.
     reference: d.reference || null,
     forwarderId: d.forwarder_id == null ? null : Number(d.forwarder_id),
     forwarderName: d.forwarder_name || null,
@@ -488,10 +510,9 @@ function registerForwarderUploadRoutes(app, deps) {
     async function paperOfUpload(conn, id) {
         const row = await readOne(conn, id);
         if (!row) return null;
-        const mrn = FC.uploadReference(row);
         return {
             shipment_id: Number(row.shipment_id), forwarder_id: Number(row.forwarder_id), forwarder_name: row.forwarder_name || '', filename: row.filename,
-            container_ref: row.container_ref || null, mrn: (mrn && mrn.reference) || null, theirs: FC.kindAllowed(row.kind, FC.dutiesOfFlags(row)),
+            container_ref: row.container_ref || null, mrn: referenceOf(row), theirs: FC.kindAllowed(row.kind, FC.dutiesOfFlags(row)),
         };
     }
     async function paperOfDocument(conn, id) {
@@ -536,6 +557,18 @@ function registerForwarderUploadRoutes(app, deps) {
         }
     };
     const actorOf = req => ({ email: req.userEmail || null, userType: req.userType });
+    /**
+     * The MRN an approval keeps a customs file under (FC.approvalReference): `reference` as
+     * the person approving confirmed it, else one already held for the file (`held`: a
+     * { reference } of FC.uploadReference, a string, or nothing). Null for a file kept with
+     * none. Refuses an entry approved with none, and anything that is not an MRN.
+     */
+    const confirmedReference = (kind, body, held) => {
+        const typed = held && typeof held === 'object' ? held.reference : held;
+        const out = FC.approvalReference({ kind, given: (body || {}).reference, typed });
+        if (out.problem) throw new Refusal(400, out.problem === 'missing' ? 'MRN_REQUIRED' : 'BAD_MRN', { field: 'reference' });
+        return out.reference;
+    };
     const idOf = (req) => {
         const id = Number(req.params.id);
         if (!Number.isSafeInteger(id) || id <= 0) throw new Refusal(400, 'BAD_FIELD', { field: 'id' }, 'Not an id.');
@@ -641,10 +674,11 @@ function registerForwarderUploadRoutes(app, deps) {
         // Whose it is, as the portal's view has it now; asked again under the locks below.
         const early = FC.uploadGate({ row, duties: row ? FC.dutiesFromFlags(row) : null, action: 'accept' });
         if (early) throw gateRefusal(early);
-        // A customs entry is kept under its MRN: one that came with none, or with something
-        // that is not one, is refused here, before anything is copied. It can be sent back.
-        const reference = FC.uploadReference(row);
-        if (reference && reference.problem) throw refuse('BAD_REFERENCE', ['reject']);
+        // A customs file's MRN is confirmed by whoever approves it (`reference`: the check's
+        // reading of the document, confirmed or corrected). The submitted entry is kept under
+        // one: an approval with none, or with something that is not one, is refused here,
+        // before anything is copied.
+        confirmedReference(row.kind, req.body, FC.uploadReference(row));
 
         // Received by a request that ran beside this one: theirs stands, and this caller is told what it filed.
         const toldWhatWasFiled = async () => {
@@ -716,9 +750,8 @@ function registerForwarderUploadRoutes(app, deps) {
             if (locked.final_key !== row.final_key || (locked.s3_etag || null) !== (row.s3_etag || null) || locked.filed_key !== filedKey) throw refuse('FILE_CHANGED', ['reload']);
 
             const reference = shipment.reference || String(shipment.id);
-            // The file's own reference number (a customs entry's MRN), from the locked row.
-            const fileRef = FC.uploadReference(locked);
-            if (fileRef && fileRef.problem) throw refuse('BAD_REFERENCE', ['reject']);
+            // The file's own reference number: a customs draft's or entry's MRN, as this approval confirmed it.
+            const fileRef = confirmedReference(locked.kind, req.body, FC.uploadReference(locked));
             const filename = String(locked.filename || shownName).trim().slice(0, 200) || shownName;
             const uploader = locked.user_email || null;
             let filed;
@@ -778,14 +811,14 @@ function registerForwarderUploadRoutes(app, deps) {
                              forwarder_upload_id, uploaded_by_email, accepted_by_email, reference)
                          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                         // Kept as its own kind: a bill of lading, or (2026-11-24) an approved draft customs
-                        // entry, or the customs entry itself with its MRN as `reference`.
+                        // entry or the customs entry itself, with the MRN confirmed at this approval as `reference`.
                         [shipment.id, reference, Number(owner.forwarderId), (forwarder && forwarder.name) || null, locked.kind, filename, filedKey, publicS3Url(filedKey),
-                            locked.content_type, bytes.length, id, uploader, actor.email || null, fileRef ? fileRef.reference : null]
+                            locked.content_type, bytes.length, id, uploader, actor.email || null, fileRef]
                     );
                     filed = { as: 'document', id: Number(ins.insertId) };
                     await recordAudit(conn, {
                         entityType: 'shipment_forwarder_document', entityId: filed.id, action: 'create', before: null,
-                        after: { shipmentId: shipment.id, forwarderId: Number(owner.forwarderId), kind: locked.kind, filename, fileSize: bytes.length, forwarderUploadId: id, ...(fileRef ? { reference: fileRef.reference } : {}) },
+                        after: { shipmentId: shipment.id, forwarderId: Number(owner.forwarderId), kind: locked.kind, filename, fileSize: bytes.length, forwarderUploadId: id, ...(fileRef ? { reference: fileRef } : {}) },
                         userEmail: actor.email,
                     });
                 }
@@ -942,10 +975,12 @@ function registerForwarderUploadRoutes(app, deps) {
         const filename = filenameOf(b);
         const forwarderId = Number(b.forwarderId);
         if (!Number.isSafeInteger(forwarderId) || forwarderId <= 0) throw new Refusal(400, 'BAD_FIELD', { field: 'forwarderId' }, 'Say whose document it is: forwarderId.');
-        // A customs entry is kept under its MRN, as one from the portal is.
-        const ref = FC.uploadReference({ kind, note: b.reference });
-        if (ref && ref.problem) throw new Refusal(400, 'MRN_REQUIRED', { field: 'reference' }, 'A customs entry is kept with its MRN: 18 letters and digits.');
-        const reference = ref ? ref.reference : null;
+        // A customs paper's MRN is not asked for here (the user, 2026-12-02): its check reads it
+        // off the document, and it is confirmed when the paper is approved. One sent with it all
+        // the same (an older ShipLine, or a person who has it to hand) is kept until then.
+        const sent = CS.isCustomsKind(kind) ? FC.normMrn(b.reference) : '';
+        if (sent && FC.mrnProblem(sent)) throw new Refusal(400, 'BAD_MRN', { field: 'reference' });
+        const reference = sent || null;
         const file = await addedFile(b);
         const fileSize = file.bytes.length;
 
@@ -1005,9 +1040,11 @@ function registerForwarderUploadRoutes(app, deps) {
     // and reject. A draft is approved or declined, the submitted entry approved or
     // sent back for changes; `note` is read by the forwarder (required on a return),
     // and `notify: true` also emails the answer to its contacts (`emailed`). Only a
-    // paper that is a step and still waits (review_status 'open').
+    // paper that is a step and still waits (review_status 'open'). An approval also
+    // confirms the paper's MRN (`reference`, as an upload's accept does): owed for the
+    // submitted entry, kept on the paper's row.
     //   → { ok, document, emailed }
-    //   403 CANNOT_DECIDE · 404 NOT_FOUND · 400 NOTE_REQUIRED | NOTE_TOO_LONG
+    //   403 CANNOT_DECIDE · 404 NOT_FOUND · 400 NOTE_REQUIRED | NOTE_TOO_LONG | MRN_REQUIRED | BAD_MRN
     //   409 NOT_A_STEP (not a customs paper our team added, or added before papers were steps)
     //   409 ALREADY_DECIDED
     const answerDocument = decision => route(`POST /forwarder-documents/:id/${decision === 'accept' ? 'approve' : 'return'}`, async (req, res) => {
@@ -1029,16 +1066,18 @@ function registerForwarderUploadRoutes(app, deps) {
             if (!review) throw new Refusal(409, 'NOT_A_STEP', { allowedNext: [] }, 'This document is not waiting for an answer: only a customs draft or entry our team added is approved or sent back here.');
             if (review !== 'open') throw refuse('ALREADY_DECIDED');
             const next = approving ? 'approved' : 'returned';
+            // The paper's MRN, as this approval confirmed it; a paper sent back keeps what it had.
+            const reference = approving ? confirmedReference(doc.kind, req.body, doc.reference) : (doc.reference || null);
             await conn.query(
                 `UPDATE shipment_forwarder_documents
-                    SET review_status = ?, decided_note = ?, decided_by_email = ?, decided_at = UTC_TIMESTAMP()
+                    SET review_status = ?, decided_note = ?, decided_by_email = ?, decided_at = UTC_TIMESTAMP(), reference = ?
                   WHERE id = ? AND review_status = 'open' AND deleted_at IS NULL`,
-                [next, note, actor.email || 'shipline', id]
+                [next, note, actor.email || 'shipline', reference, id]
             );
             await recordAudit(conn, {
                 entityType: 'shipment_forwarder_document', entityId: id, action: approving ? 'approve' : 'return',
-                before: { review: 'open' },
-                after: { review: next, kind: doc.kind, shipmentId: Number(doc.shipment_id), forwarderId: Number(doc.forwarder_id), ...(note ? { note } : {}) },
+                before: { review: 'open', ...(approving && (doc.reference || null) !== reference ? { reference: doc.reference || null } : {}) },
+                after: { review: next, kind: doc.kind, shipmentId: Number(doc.shipment_id), forwarderId: Number(doc.forwarder_id), ...(note ? { note } : {}), ...(approving && reference ? { reference } : {}) },
                 userEmail: actor.email,
             });
             const [now] = await conn.query(`SELECT ${DOCUMENT_COLUMNS} FROM shipment_forwarder_documents d WHERE d.id = ?`, [id]);

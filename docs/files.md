@@ -95,7 +95,7 @@ Not here: JFPRO and Workflows documents, and three kinds of portal file this ser
 
 ### The MRN, and what else a file can be found by
 
-- **Typed:** `shipment_forwarder_documents.reference`, or the note of a waiting, sent-back or taken-back customs entry. For that kind of upload, the note *is* the MRN.
+- **Typed** (confirmed by a person): `shipment_forwarder_documents.reference`, the MRN confirmed when a customs draft or entry was approved (2026-12-02: nobody types it with the file; the approval confirms what the check read), or the note of a waiting, sent-back or taken-back customs entry when that note is an MRN (one sent while the portal still asked for it).
 - **Read by AI:** `customs_entry_checks.mrn`, matched to the file by its upload, its filed document, or, for a staff file, its `s3_key`. The newest successful reading **that has an MRN** gives it, so a later reading that failed or found none hides nothing. An MRN of an unusual shape is kept.
 - If the typed and read MRNs **differ, both are sent**. The difference is worth seeing, and the file must be found by either.
 

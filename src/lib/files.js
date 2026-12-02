@@ -266,7 +266,8 @@ const SOURCES = Object.freeze({
         file: r => ({ ...named(r), type: own(UPLOAD_TYPES, r.kind) || 'forwarder_paper', from: r.forwarder_upload_id == null ? 'staff' : 'forwarder' }),
         link: (r, L) => { L.container(r.shipment_id); L.forwarder(r.forwarder_id); },
         refs: (r, R, x) => {
-            if (r.kind === 'customs_entry') R.add('mrn', r.reference);
+            // The MRN confirmed when a customs draft or entry was approved.
+            if (r.kind === 'customs_entry' || r.kind === 'customs_draft') R.add('mrn', r.reference);
             R.checks(x.checks.filter(c => Number(c.forwarder_document_id) === Number(r.id)
                 || (r.forwarder_upload_id != null && Number(c.forwarder_upload_id) === Number(r.forwarder_upload_id))));
         },
@@ -356,8 +357,9 @@ const SOURCES = Object.freeze({
     'fwd-upload': {
         from: jp => `${jp}.forwarder_uploads d`,
         where: () => "d.upload_status IN ('sent', 'withdrawn') AND d.final_key IS NOT NULL AND d.final_key <> ''",
-        // note: a customs entry's MRN (forwarder-containers.js uploadReference).
-        // For any other kind it is a note, and is not used.
+        // note: the MRN a forwarder typed with a customs entry when the portal still
+        // asked for one (forwarder-containers.js uploadReference). Otherwise it is a
+        // note, and is not used.
         columns: `d.id, d.shipment_id, d.forwarder_id, d.kind, d.note, d.filename, d.final_key, d.content_type, d.file_size,
             d.upload_status, d.review_status, d.user_email, ${iso('COALESCE(d.sent_at, d.created_at)')}`,
         state: r => (clean(r.final_key) ? own({ open: 'waiting', rejected: 'rejected', withdrawn: 'withdrawn' }, FC.uploadReviewState(r)) : null),

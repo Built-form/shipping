@@ -477,7 +477,7 @@ test('accept a bill of lading: kept with the container\'s forwarder documents', 
     assert.match(put.Key, /^forwarder-documents\/[0-9a-f-]{36}\/B_L_339\.pdf$/);
     const ins = t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0];
     assert.match(ins.sql, /\(shipment_id, shipment_reference, forwarder_id, forwarder_name, kind, filename, s3_key, public_url, content_type, file_size, forwarder_upload_id, uploaded_by_email, accepted_by_email, reference\)/);
-    // The last one is a customs entry's MRN: a bill of lading has none.
+    // The last one is a customs file's MRN, confirmed at its approval: a bill of lading has none.
     assert.deepEqual(ins.params, [1214, '339', 4, 'test2forwarder', 'bill_of_lading', 'B/L 339.pdf', put.Key, `https://po.example/${put.Key}`, 'application/pdf', PDF.length, 70, 'mei@fwd.example', 'ops@us.com', null]);
     // Never the B/L number on the shipment: that drives a payment flag.
     assert.equal(sqlOf(t).some(s => /bl_number/.test(s)), false);
@@ -582,17 +582,23 @@ test('where the portal\'s table is not on this server, a decision says so', asyn
     assert.deepEqual([r.status, r.body.code], [503, 'PORTAL_UNAVAILABLE']);
 });
 
-// ── the customs entry itself, with its MRN (2026-11-24) ──────────────────
+// ── the customs entry itself (2026-11-24), and its MRN (2026-12-02) ──────
+//
+// Nobody types the MRN with the file any more: the check reads it off the
+// document, and whoever approves the file confirms or corrects it (`reference`
+// on the accept). An entry sent while the portal still asked has it in its note.
 
 const MRN = '26GB1A2B3C4D5E6F7G';
+const OTHER_MRN = '26GB9Z8Y7X6W5V4U3T';
+// As the portal sends one now: no note.
 const ENTRY = (over = {}) => UPLOAD({
-    id: 71, forwarder_id: 3, forwarder_name: 'DCG', kind: 'customs_entry', filename: 'entry.pdf', note: ' 26gb1a2b3c4d5e6f7g ',
+    id: 71, forwarder_id: 3, forwarder_name: 'DCG', kind: 'customs_entry', filename: 'entry.pdf', note: null,
     does_freight: 0, does_delivery: 0, does_customs: 1, ...over,
 });
 
-test('accept a customs entry: kept with the forwarder documents as its own kind, with its MRN, and no draft is needed first', async () => {
+test('accept a customs entry: kept with the forwarder documents as its own kind, under the MRN the approval confirmed, and no draft is needed first', async () => {
     const t = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY() });
-    const r = await t.call(ACCEPT, { body: { kind: 'customs_entry' } });
+    const r = await t.call(ACCEPT, { body: { kind: 'customs_entry', reference: ' 26gb1a2b-3c4d5e6f7g ' } });
     assert.equal(r.status, 200);
     assert.deepEqual(r.body.filed.as, 'document');
     const [insert] = t.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
@@ -603,23 +609,69 @@ test('accept a customs entry: kept with the forwarder documents as its own kind,
     const audit = t.audits.find(a => a.entityType === 'shipment_forwarder_document');
     assert.equal(audit.after.kind, 'customs_entry');
     assert.equal(audit.after.reference, MRN);
-    // Any other kind is kept with no reference.
-    const draft = build({ shipment: CUSTOMS_SHIPMENT(), row: DRAFT({ note: 'Please check box 33' }) });
-    await draft.call(ACCEPT, { body: { kind: 'customs_draft' } });
-    assert.equal(draft.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), null);
 });
 
-test('a customs entry with no MRN, or one that is not an MRN, is refused before anything is copied: it can only be sent back', async () => {
-    for (const note of [null, '', 'see attached', '26GB1A2B3C4D5E6F7']) {
-        const t = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note }) });
-        const r = await t.call(ACCEPT, { body: { kind: 'customs_entry' } });
-        assert.deepEqual(r, { status: 409, body: refusal('BAD_REFERENCE', ['reject']) }, String(note));
-        assert.equal(t.db.wrote(/shipment_forwarder_documents|SET filed_key/).length, 0);
+test('accept a customs entry sent when the portal still asked for its MRN: the one typed stands unless the approval corrects it', async () => {
+    // An approval that says nothing of it (a ShipLine from before 2026-12-02) keeps the one the forwarder typed.
+    const old = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note: ' 26gb1a2b3c4d5e6f7g ' }) });
+    assert.equal((await old.call(ACCEPT, { body: { kind: 'customs_entry' } })).status, 200);
+    assert.equal(old.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), MRN);
+    // What the person approving confirmed wins over what was typed.
+    const amended = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note: MRN }) });
+    assert.equal((await amended.call(ACCEPT, { body: { kind: 'customs_entry', reference: OTHER_MRN } })).status, 200);
+    assert.equal(amended.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), OTHER_MRN);
+});
+
+test('accept a customs draft: its MRN is kept when the approval confirms one, and none is owed', async () => {
+    for (const body of [{ kind: 'customs_draft' }, { kind: 'customs_draft', reference: '' }, { kind: 'customs_draft', reference: null }]) {
+        const t = build({ shipment: CUSTOMS_SHIPMENT(), row: DRAFT({ note: 'Please check box 33' }) });
+        assert.equal((await t.call(ACCEPT, { body })).status, 200, JSON.stringify(body));
+        assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), null);
+        assert.ok(!('reference' in t.audits.find(a => a.entityType === 'shipment_forwarder_document').after));
     }
+    const t = build({ shipment: CUSTOMS_SHIPMENT(), row: DRAFT() });
+    assert.equal((await t.call(ACCEPT, { body: { kind: 'customs_draft', reference: MRN } })).status, 200);
+    assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), MRN);
+    // A bill of lading never keeps one, whatever is sent.
+    const bl = build({ row: UPLOAD({ kind: 'bill_of_lading', filename: 'bl.pdf' }) });
+    assert.equal((await bl.call(ACCEPT, { body: { reference: MRN } })).status, 200);
+    assert.equal(bl.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), null);
+});
+
+test('a customs entry approved with no MRN, or with something that is not one, is refused before anything is copied', async () => {
+    const cases = [
+        [{}, 'MRN_REQUIRED'], [{ reference: '' }, 'MRN_REQUIRED'], [{ reference: null }, 'MRN_REQUIRED'], [{ reference: '   ' }, 'MRN_REQUIRED'],
+        [{ reference: 'see attached' }, 'BAD_MRN'], [{ reference: '26GB1A2B3C4D5E6F7' }, 'BAD_MRN'],
+    ];
+    for (const [extra, code] of cases) {
+        // A note that is not an MRN is only a note.
+        for (const note of [null, 'see attached']) {
+            const t = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note }) });
+            const r = await t.call(ACCEPT, { body: { kind: 'customs_entry', ...extra } });
+            assert.deepEqual(r, { status: 400, body: { error: UPLOAD_REFUSAL_TEXT[code], code, field: 'reference' } }, `${JSON.stringify(extra)} ${note}`);
+            assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents|SET filed_key/).length, 0);
+            assert.deepEqual(t.s3Calls, []);
+        }
+    }
+    // A draft with something that is not an MRN is refused too; an entry cleared of the one that was typed is owed one.
+    const draft = build({ shipment: CUSTOMS_SHIPMENT(), row: DRAFT() });
+    assert.deepEqual([(await draft.call(ACCEPT, { body: { kind: 'customs_draft', reference: 'TBC' } })).body.code, draft.s3Calls.length], ['BAD_MRN', 0]);
+    const cleared = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note: MRN }) });
+    assert.equal((await cleared.call(ACCEPT, { body: { kind: 'customs_entry', reference: '' } })).body.code, 'MRN_REQUIRED');
     // It can still be sent back, by a page that names its kind.
-    const t = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY({ note: 'see attached' }) });
-    const r = await t.call(REJECT, { body: { note: 'The MRN is missing', kind: 'customs_entry' } });
+    const t = build({ shipment: CUSTOMS_SHIPMENT(), row: ENTRY() });
+    const r = await t.call(REJECT, { body: { note: 'The entry is for another container', kind: 'customs_entry' } });
     assert.equal(r.status, 200);
+});
+
+test('an upload says the MRN confirmed at its approval; until then, the one its forwarder typed when the portal asked', async () => {
+    const said = async (row) => (await build({ shipment: CUSTOMS_SHIPMENT(), row }).call(REJECT, { body: { note: 'Wrong container', kind: row.kind } })).body.upload;
+    assert.deepEqual([(await said(ENTRY())).reference, (await said(ENTRY())).note], [null, null]);
+    assert.deepEqual([(await said(ENTRY({ note: 'see attached' }))).reference, (await said(ENTRY({ note: 'see attached' }))).note], [null, 'see attached']);
+    assert.deepEqual([(await said(ENTRY({ note: ' 26gb1a2b3c4d5e6f7g ' }))).reference, (await said(ENTRY({ note: MRN }))).note], [MRN, null]);
+    assert.equal((await said(ENTRY({ note: MRN, filed_reference: OTHER_MRN }))).reference, OTHER_MRN, 'the confirmed one wins');
+    assert.equal((await said(DRAFT({ filed_reference: MRN }))).reference, MRN, 'a draft’s too');
+    assert.equal((await said(UPLOAD({ kind: 'bill_of_lading', filed_reference: 'X' }))).reference, null);
 });
 
 test('a customs entry is decided only by a ShipLine that names its kind', async () => {
@@ -708,20 +760,30 @@ test('add: the container is locked first, then asked for a duplicate again, and 
     assert.equal(sqlOf(raced).at(-1), 'ROLLBACK');
 });
 
-test('add a customs entry: its MRN is required and kept in its one form; no other kind keeps a reference', async () => {
-    const t = buildAdd();
-    assert.equal((await t.add(BL({ kind: 'customs_entry', reference: ' 26gb1a2b-3c4d5e6f7g ' }))).status, 201);
-    assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params[5], MRN);
-    assert.equal(t.audits[0].after.reference, MRN);
-    for (const reference of [undefined, null, '', 'see attached', '26GB1A2B3C4D5E6F7', 26]) {
-        const no = buildAdd();
-        const r = await no.add(BL({ kind: 'customs_entry', reference }));
-        assert.deepEqual([r.status, r.body.code, r.body.field], [400, 'MRN_REQUIRED', 'reference'], String(reference));
-        wroteNothing(no);
+test('add a customs paper: no MRN is asked for (it is confirmed at its approval); one sent all the same is kept in its one form', async () => {
+    // 2026-12-02: the check reads the MRN off the document, and whoever approves the paper confirms it.
+    for (const kind of ['customs_entry', 'customs_draft']) {
+        for (const reference of [undefined, null, '', '  ']) {
+            const none = buildAdd();
+            assert.equal((await none.add(BL({ kind, reference }))).status, 201, `${kind} ${String(reference)}`);
+            assert.equal(none.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params[5], null);
+            assert.ok(!('reference' in none.audits[0].after));
+        }
+        const t = buildAdd();
+        assert.equal((await t.add(BL({ kind, reference: ' 26gb1a2b-3c4d5e6f7g ' }))).status, 201, kind);
+        assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params[5], MRN);
+        assert.equal(t.audits[0].after.reference, MRN);
+        for (const reference of ['see attached', '26GB1A2B3C4D5E6F7', 26]) {
+            const no = buildAdd();
+            const r = await no.add(BL({ kind, reference }));
+            assert.deepEqual([r.status, r.body.code, r.body.field], [400, 'BAD_MRN', 'reference'], `${kind} ${String(reference)}`);
+            wroteNothing(no);
+        }
     }
-    for (const kind of ['bill_of_lading', 'customs_draft', 'other']) {
+    // No other kind keeps a reference, whatever is sent.
+    for (const kind of ['bill_of_lading', 'other']) {
         const other = buildAdd();
-        assert.equal((await other.add(BL({ kind, reference: MRN }))).status, 201, kind);
+        assert.equal((await other.add(BL({ kind, reference: 'anything' }))).status, 201, kind);
         const [ins] = other.db.wrote(/^INSERT INTO shipment_forwarder_documents/);
         assert.deepEqual([ins.params[4], ins.params[5]], [kind, null]);
         assert.ok(!('reference' in other.audits[0].after));
@@ -823,7 +885,7 @@ function buildPaper(paper = PAPER(), over = {}) {
     const t = build({
         rules: [
             [/FROM shipment_forwarder_documents d WHERE d\.id = \?/, () => [now ? [{ ...now }] : []]],
-            [/^UPDATE shipment_forwarder_documents SET review_status = \?/, (p) => { Object.assign(now, { review_status: p[0], decided_note: p[1], decided_by_email: p[2], decided_at_iso: '2026-12-01T14:00:00Z' }); return [{ affectedRows: 1 }]; }],
+            [/^UPDATE shipment_forwarder_documents SET review_status = \?/, (p) => { Object.assign(now, { review_status: p[0], decided_note: p[1], decided_by_email: p[2], reference: p[3], decided_at_iso: '2026-12-01T14:00:00Z' }); return [{ affectedRows: 1 }]; }],
         ],
         ...over,
     });
@@ -831,7 +893,7 @@ function buildPaper(paper = PAPER(), over = {}) {
 }
 
 test('add a customs draft or entry: it is a step that waits for our answer; any other paper is filed', async () => {
-    for (const [kind, extra, review] of [['customs_draft', {}, 'open'], ['customs_entry', { reference: MRN }, 'open'], ['other', {}, null], ['bill_of_lading', {}, null]]) {
+    for (const [kind, extra, review] of [['customs_draft', {}, 'open'], ['customs_entry', {}, 'open'], ['other', {}, null], ['bill_of_lading', {}, null]]) {
         const t = buildAdd();
         assert.equal((await t.add(BL({ kind, ...extra }))).status, 201, kind);
         assert.equal(t.db.wrote(/^INSERT INTO shipment_forwarder_documents/)[0].params.at(-1), review, kind);
@@ -861,10 +923,11 @@ test('approve an added paper: under the row’s lock, with our words when we wro
     assert.match(sql[sql.indexOf('BEGIN') + 1], /FROM shipment_forwarder_documents d WHERE d\.id = \? FOR UPDATE$/);
     const [write] = t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/);
     assert.match(write.sql, /WHERE id = \? AND review_status = 'open' AND deleted_at IS NULL$/);
-    assert.deepEqual(write.params, ['approved', 'Thank you', 'ops@us.com', 902]);
+    // An approval that says nothing of the MRN (a ShipLine from before 2026-12-02) keeps the one the paper was added with.
+    assert.deepEqual(write.params, ['approved', 'Thank you', 'ops@us.com', MRN, 902]);
     assert.deepEqual(t.audits, [{
         entityType: 'shipment_forwarder_document', entityId: 902, action: 'approve', before: { review: 'open' },
-        after: { review: 'approved', kind: 'customs_entry', shipmentId: 1214, forwarderId: 3, note: 'Thank you' }, userEmail: 'ops@us.com',
+        after: { review: 'approved', kind: 'customs_entry', shipmentId: 1214, forwarderId: 3, note: 'Thank you', reference: MRN }, userEmail: 'ops@us.com',
     }]);
     // The portal's own tables are not touched: this paper has no upload there.
     assert.equal(t.db.wrote(/jportal/).length, 0);
@@ -878,8 +941,12 @@ test('return an added paper: a draft is declined, an entry sent back for changes
     const t = buildPaper();
     const r = await t.answer(RETURN_DOC, { note: 'Item 3: commodity code 3926909790' });
     assert.deepEqual([r.status, r.body.document.review, r.body.document.decidedNote], [200, 'returned', 'Item 3: commodity code 3926909790']);
-    assert.deepEqual(t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/)[0].params, ['returned', 'Item 3: commodity code 3926909790', 'ops@us.com', 902]);
+    // A paper sent back keeps the MRN it had (none here), whatever the call sends.
+    assert.deepEqual(t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/)[0].params, ['returned', 'Item 3: commodity code 3926909790', 'ops@us.com', null, 902]);
     assert.equal(t.audits[0].action, 'return');
+    const kept = buildPaper(PAPER({ kind: 'customs_entry', reference: MRN }));
+    await kept.answer(RETURN_DOC, { note: 'Item 3: commodity code 3926909790', reference: OTHER_MRN });
+    assert.equal(kept.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/)[0].params[3], MRN);
     for (const note of [undefined, '', '  ', 'no']) {
         const no = buildPaper();
         const refused = await no.answer(RETURN_DOC, { note });
@@ -892,6 +959,40 @@ test('return an added paper: a draft is declined, an entry sent back for changes
         assert.deepEqual([refused.status, refused.body.code], [400, 'NOTE_TOO_LONG'], route);
     }
     assert.equal(long.db.asked.length, 0);
+});
+
+test('approve an added paper: its MRN is the one the approval confirmed; owed for the entry, not for a draft', async () => {
+    const write = t => t.db.wrote(/^UPDATE shipment_forwarder_documents SET review_status/);
+    // Added with none (nobody types it any more): the approval confirms what the check read.
+    const entry = buildPaper(PAPER({ kind: 'customs_entry' }));
+    const r = await entry.answer(APPROVE_DOC, { reference: ' 26gb1a2b-3c4d5e6f7g ' });
+    assert.deepEqual([r.status, r.body.document.review, r.body.document.reference], [200, 'approved', MRN]);
+    assert.equal(write(entry)[0].params[3], MRN);
+    assert.deepEqual([entry.audits[0].before, entry.audits[0].after.reference], [{ review: 'open', reference: null }, MRN]);
+    // One it was added with is corrected by the approval.
+    const amended = buildPaper(PAPER({ kind: 'customs_entry', reference: MRN }));
+    assert.equal((await amended.answer(APPROVE_DOC, { reference: OTHER_MRN })).body.document.reference, OTHER_MRN);
+    assert.deepEqual([amended.audits[0].before.reference, amended.audits[0].after.reference], [MRN, OTHER_MRN]);
+    // The submitted entry is owed one; anything given must be one. Nothing is written.
+    for (const [paper, body, code] of [
+        [PAPER({ kind: 'customs_entry' }), {}, 'MRN_REQUIRED'],
+        [PAPER({ kind: 'customs_entry', reference: MRN }), { reference: '' }, 'MRN_REQUIRED'],
+        [PAPER({ kind: 'customs_entry' }), { reference: 'see the file' }, 'BAD_MRN'],
+        [PAPER(), { reference: 'TBC' }, 'BAD_MRN'],
+    ]) {
+        const no = buildPaper(paper);
+        const refused = await no.answer(APPROVE_DOC, body);
+        assert.deepEqual([refused.status, refused.body.code, refused.body.field], [400, code, 'reference'], `${paper.kind} ${JSON.stringify(body)}`);
+        assert.equal(write(no).length, 0);
+        assert.deepEqual(no.audits, []);
+        assert.equal(sqlOf(no).at(-1), 'ROLLBACK');
+    }
+    // A draft may have none, and keeps one that is confirmed.
+    const draft = buildPaper();
+    assert.equal((await draft.answer(APPROVE_DOC, {})).status, 200);
+    assert.equal(write(draft)[0].params[3], null);
+    const lodged = buildPaper();
+    assert.equal((await lodged.answer(APPROVE_DOC, { reference: MRN })).body.document.reference, MRN);
 });
 
 test('answer an added paper: only a role that may decide, only one that exists, and an email is asked for by `notify` alone', async () => {

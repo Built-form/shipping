@@ -7,10 +7,21 @@
 //      of the entry before it is lodged. We check it against our documents and
 //      answer: approved, or declined with a reason. A declined draft is
 //      corrected and sent again.
-//   2. SUBMITTED ENTRY. The entry as it was lodged, with its MRN: the first
-//      thing sent by a forwarder that sends no draft. We check it again and
-//      answer: approved, or changes needed with what to change. The forwarder
-//      amends the entry and sends the amended one, until one is approved.
+//   2. SUBMITTED ENTRY. The entry as it was lodged: the first thing sent by a
+//      forwarder that sends no draft. We check it again and answer: approved,
+//      or changes needed with what to change. The forwarder amends the entry
+//      and sends the amended one, until one is approved.
+//
+// ONCE A DRAFT IS APPROVED, THE SUBMITTED ENTRY IS OPTIONAL (the user,
+// 2026-12-02): nothing more is owed, so `draft_approved` waits on nobody and
+// nothing asks for the entry. One sent all the same is checked and answered as
+// before.
+//
+// THE MRN is typed by nobody with the file: the check reads it off the draft or
+// the entry, and whoever approves the file confirms or corrects it
+// (forwarder-containers.js approvalReference). A step's `reference` is the MRN
+// of the file it stands on; `reference` on the whole is the entry's, else the
+// draft's.
 //
 // A step is read off the forwarder's files of its kind (`customs_draft`,
 // `customs_entry`), each of which holds where it stands: waiting for us,
@@ -35,7 +46,7 @@ const WAITING_ON = Object.freeze({
     none: 'forwarder',
     draft_checking: 'us',
     draft_declined: 'forwarder',
-    draft_approved: 'forwarder',
+    draft_approved: 'nobody',
     entry_checking: 'us',
     entry_changes: 'forwarder',
     approved: 'nobody',
@@ -73,9 +84,11 @@ function stepOf(files) {
  *     stage      none | draft_checking | draft_declined | draft_approved |
  *                entry_checking | entry_changes | approved
  *     waitingOn  'us' | 'forwarder' | 'nobody'
- *     draft      { state: none | skipped | checking | declined | approved, rounds, uploadId, documentId, open }
- *     entry      { state: none | checking | changes | approved, rounds, uploadId, documentId, reference }
+ *     reference  the MRN the whole is known by: the entry's, else the draft's; null when none is confirmed
+ *     draft      { state: none | skipped | checking | declined | approved, rounds, uploadId, documentId, open, reference }
+ *     entry      { state: none | checking | changes | approved, rounds, uploadId, documentId, reference, optional }
  *   }
+ * `entry.optional`: the draft is approved, so no entry is owed (`draft_approved`).
  * `rounds`: how many of that step came. `uploadId` / `documentId`: the file the
  * step stands on, by where it is kept (one of the two, or neither).
  * `draft.open`: a draft may still be sent (not while an entry is with us, nor
@@ -106,15 +119,20 @@ function customsSteps(files) {
     const draftState = d.state === 'none'
         ? (e.state === 'none' ? 'none' : 'skipped')
         : d.state === 'returned' ? 'declined' : d.state;
+    const entryRef = (e.file && e.file.reference) || null;
+    const draftRef = (d.file && d.file.reference) || null;
     return {
         stage,
         waitingOn: WAITING_ON[stage],
-        draft: { state: draftState, rounds: d.rounds, ...idsOf(d), open: e.state !== 'checking' && e.state !== 'approved' },
+        reference: entryRef || draftRef,
+        draft: { state: draftState, rounds: d.rounds, ...idsOf(d), open: e.state !== 'checking' && e.state !== 'approved', reference: draftRef },
         entry: {
             state: e.state === 'returned' ? 'changes' : e.state,
             rounds: e.rounds,
             ...idsOf(e),
-            reference: (e.file && e.file.reference) || null,
+            reference: entryRef,
+            // The draft is approved and stands: the submitted entry may still come, and is not owed.
+            optional: stage === 'draft_approved',
         },
     };
 }
@@ -133,11 +151,18 @@ function roundsOf(files) {
     return out;
 }
 
-/** An upload's row (upload_status, review_status, kind, id, note, sent_at_iso) as a file of customsSteps; null when it is not one. */
+/**
+ * An upload's row (upload_status, review_status, kind, id, note, sent_at_iso, filed_reference?) as a file of
+ * customsSteps; null when it is not one. Its MRN: the one confirmed when it was approved (`filed_reference`,
+ * where the caller read it), else the one the forwarder typed with an entry when the portal still asked (its
+ * note, when that is an MRN: forwarder-containers.js uploadReference).
+ */
 function fileOfRow(row) {
     if (!row || !isCustomsKind(row.kind) || row.upload_status !== 'sent') return null;
     const state = row.review_status === 'received' ? 'approved' : row.review_status === 'rejected' ? 'returned' : 'waiting';
-    return { id: Number(row.id), source: 'upload', kind: row.kind, state, at: row.sent_at_iso || null, reference: row.kind === ENTRY ? (row.note || null) : null };
+    const typed = row.kind === ENTRY ? String(row.note ?? '').toUpperCase().replace(/[\s-]+/g, '') : '';
+    const reference = row.filed_reference || (/^\d{2}[A-Z]{2}[A-Z0-9]{14}$/.test(typed) ? typed : null);
+    return { id: Number(row.id), source: 'upload', kind: row.kind, state, at: row.sent_at_iso || null, reference };
 }
 
 // What a paper our team added holds in review_status (2026-12-01_31), as a file's state.
@@ -154,19 +179,19 @@ function fileOfDocument(row) {
     if (!row || !isCustomsKind(row.kind) || row.deleted_at || row.forwarder_upload_id != null) return null;
     const state = DOCUMENT_STATE[row.review_status];
     if (!state) return null;
-    return { id: Number(row.id), source: 'document', kind: row.kind, state, at: row.created_at_iso || null, reference: row.kind === ENTRY ? (row.reference || null) : null };
+    return { id: Number(row.id), source: 'document', kind: row.kind, state, at: row.created_at_iso || null, reference: row.reference || null };
 }
 
 /**
  * What the container email asks its customs holder for, by where the entry
- * stands: nothing while something of theirs is with us, nor once the entry is
- * approved; the amended entry after we asked for changes.
+ * stands: nothing while something of theirs is with us, nor once the entry or
+ * a draft is approved (the entry is then optional); the amended entry after we
+ * asked for changes.
  */
 function customsAsks(steps) {
     const stage = steps ? steps.stage : 'none';
-    if (stage === 'approved' || stage === 'entry_checking' || stage === 'draft_checking') return [];
+    if (stage === 'approved' || stage === 'draft_approved' || stage === 'entry_checking' || stage === 'draft_checking') return [];
     if (stage === 'entry_changes') return ['customsEntryAmended'];
-    if (stage === 'draft_approved') return ['customsEntry'];
     // Nothing yet, or a draft we declined: the draft (again), then the entry.
     return ['customsDraft', 'customsEntry'];
 }

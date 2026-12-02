@@ -21,7 +21,8 @@ const VECTORS = [
     ['a draft is with us', [draft(1, 'waiting')], ['draft_checking', 'us', 'checking', 'none']],
     ['the draft was declined', [draft(1, 'returned')], ['draft_declined', 'forwarder', 'declined', 'none']],
     ['a corrected draft is with us', [draft(1, 'returned'), draft(2, 'waiting')], ['draft_checking', 'us', 'checking', 'none']],
-    ['the draft was approved', [draft(1, 'returned'), draft(2, 'approved')], ['draft_approved', 'forwarder', 'approved', 'none']],
+    // 2026-12-02: with a draft approved the submitted entry is optional, so nobody is waited on.
+    ['the draft was approved: the entry is optional', [draft(1, 'returned'), draft(2, 'approved')], ['draft_approved', 'nobody', 'approved', 'none']],
     ['the entry, after an approved draft', [draft(1, 'approved'), entry(2, 'waiting')], ['entry_checking', 'us', 'approved', 'checking']],
     ['no draft: the entry is the first thing sent', [entry(1, 'waiting')], ['entry_checking', 'us', 'skipped', 'checking']],
     ['changes asked to the entry', [entry(1, 'returned')], ['entry_changes', 'forwarder', 'skipped', 'changes']],
@@ -30,7 +31,7 @@ const VECTORS = [
     ['an entry sent over a draft still with us', [draft(1, 'waiting'), entry(2, 'waiting')], ['entry_checking', 'us', 'checking', 'checking']],
     ['an entry approved over a declined draft', [draft(1, 'returned'), entry(2, 'approved')], ['approved', 'nobody', 'declined', 'approved']],
     ['a draft of the amendment, after changes were asked', [entry(1, 'returned'), draft(2, 'waiting')], ['draft_checking', 'us', 'checking', 'changes']],
-    ['that draft approved: the amended entry is awaited', [entry(1, 'returned'), draft(2, 'approved')], ['draft_approved', 'forwarder', 'approved', 'changes']],
+    ['that draft approved: the amended entry is optional too', [entry(1, 'returned'), draft(2, 'approved')], ['draft_approved', 'nobody', 'approved', 'changes']],
     ['changes asked after an approved draft', [draft(1, 'approved'), entry(2, 'returned')], ['entry_changes', 'forwarder', 'approved', 'changes']],
     ['an older file still waiting counts as with us', [entry(1, 'waiting'), entry(2, 'returned')], ['entry_checking', 'us', 'skipped', 'checking']],
 ];
@@ -51,6 +52,29 @@ test('customsSteps: rounds, the file each step stands on, and the entry’s MRN'
     assert.deepEqual([s.entry.rounds, s.entry.uploadId, s.entry.reference], [2, 4, '26GBBBBBBBBBBBBBBB']);
 });
 
+test('customsSteps: once a draft is approved the submitted entry is optional, until one is sent', () => {
+    const optional = files => CS.customsSteps(files).entry.optional;
+    assert.equal(optional([draft(1, 'approved')]), true);
+    assert.equal(optional([entry(1, 'returned'), draft(2, 'approved')]), true, 'the approved draft is the newer answer');
+    assert.equal(optional([]), false);
+    assert.equal(optional([draft(1, 'waiting')]), false);
+    assert.equal(optional([draft(1, 'returned')]), false);
+    assert.equal(optional([entry(1, 'waiting')]), false);
+    assert.equal(optional([draft(1, 'approved'), entry(2, 'waiting')]), false, 'one sent all the same is answered');
+    assert.equal(optional([draft(1, 'approved'), entry(2, 'returned')]), false, 'changes we asked for are owed');
+    assert.equal(optional([draft(1, 'approved'), entry(2, 'approved')]), false);
+});
+
+test('customsSteps: the MRN is the one confirmed on the file a step stands on; the whole is known by the entry’s, else the draft’s', () => {
+    const withRef = (file, reference) => ({ ...file, reference });
+    const drafted = CS.customsSteps([withRef(draft(1, 'approved'), '26GBDDDDDDDDDDDDDD')]);
+    assert.deepEqual([drafted.reference, drafted.draft.reference, drafted.entry.reference], ['26GBDDDDDDDDDDDDDD', '26GBDDDDDDDDDDDDDD', null]);
+    const both = CS.customsSteps([withRef(draft(1, 'approved'), '26GBDDDDDDDDDDDDDD'), entry(2, 'approved', '26GBEEEEEEEEEEEEEE')]);
+    assert.deepEqual([both.reference, both.draft.reference, both.entry.reference], ['26GBEEEEEEEEEEEEEE', '26GBDDDDDDDDDDDDDD', '26GBEEEEEEEEEEEEEE']);
+    const none = CS.customsSteps([draft(1, 'approved')]);
+    assert.deepEqual([none.reference, none.draft.reference, none.entry.reference], [null, null, null]);
+});
+
 test('customsSteps: a draft may be sent until an entry is with us or approved', () => {
     const open = files => CS.customsSteps(files).draft.open;
     assert.equal(open([]), true);
@@ -67,6 +91,13 @@ test('fileOfRow: an upload’s row as a file; one not sent, taken back or of ano
     assert.equal(CS.fileOfRow(row({ review_status: 'received' })).state, 'approved');
     assert.equal(CS.fileOfRow(row({ review_status: 'rejected' })).state, 'returned');
     assert.equal(CS.fileOfRow(row({ kind: 'customs_draft', note: 'a note' })).reference, null);
+    // 2026-12-02: nobody types the MRN with the file. An entry's note is one only when it has the shape of one
+    // (typed when the portal still asked); the MRN confirmed at approval, where it was read, comes first.
+    assert.equal(CS.fileOfRow(row({ note: null })).reference, null);
+    assert.equal(CS.fileOfRow(row({ note: 'see the file' })).reference, null);
+    assert.equal(CS.fileOfRow(row({ note: ' 26gb 1a2b3c4d5e6f7g ' })).reference, '26GB1A2B3C4D5E6F7G');
+    assert.equal(CS.fileOfRow(row({ review_status: 'received', filed_reference: '26GBZZZZZZZZZZZZZZ' })).reference, '26GBZZZZZZZZZZZZZZ');
+    assert.equal(CS.fileOfRow(row({ kind: 'customs_draft', note: null, review_status: 'received', filed_reference: '26GBZZZZZZZZZZZZZZ' })).reference, '26GBZZZZZZZZZZZZZZ');
     assert.equal(CS.fileOfRow(row({ upload_status: 'withdrawn' })), null);
     assert.equal(CS.fileOfRow(row({ upload_status: 'draft' })), null);
     assert.equal(CS.fileOfRow(row({ kind: 'invoice' })), null);
@@ -91,7 +122,7 @@ const MIXED = [
     ['that added entry approved', [at(entry(500, 'returned'), '09:00'), added(entry(3, 'approved'), '11:00')], ['approved', 'nobody', 'skipped', 'approved']],
     ['an added entry sent back, then the amended one uploaded and approved', [added(entry(900, 'returned'), '09:00'), at(entry(4, 'approved'), '11:00')], ['approved', 'nobody', 'skipped', 'approved']],
     ['an uploaded draft approved, then changes asked to an added entry', [at(draft(500, 'approved'), '09:00'), added(entry(3, 'returned'), '11:00')], ['entry_changes', 'forwarder', 'approved', 'changes']],
-    ['changes asked to an upload, then an added draft of the amendment approved', [at(entry(500, 'returned'), '09:00'), added(draft(3, 'approved'), '11:00')], ['draft_approved', 'forwarder', 'approved', 'changes']],
+    ['changes asked to an upload, then an added draft of the amendment approved', [at(entry(500, 'returned'), '09:00'), added(draft(3, 'approved'), '11:00')], ['draft_approved', 'nobody', 'approved', 'changes']],
 ];
 
 test('customsSteps: a paper our team added counts as one uploaded, and the newer file is told by its time', () => {
@@ -123,6 +154,7 @@ test('fileOfDocument: a paper our team added as a file; one that is not a step i
     assert.equal(CS.fileOfDocument(doc({ review_status: 'approved' })).state, 'approved');
     assert.equal(CS.fileOfDocument(doc({ review_status: 'returned' })).state, 'returned');
     assert.equal(CS.fileOfDocument(doc({ kind: 'customs_draft', reference: null })).reference, null);
+    assert.equal(CS.fileOfDocument(doc({ kind: 'customs_draft', review_status: 'approved' })).reference, '26GB1A2B3C4D5E6F7G', 'a draft’s MRN, confirmed at its approval');
     // From before papers were steps, accepted from the portal (its upload is the file), removed, or another kind.
     assert.equal(CS.fileOfDocument(doc({ review_status: null })), null);
     assert.equal(CS.fileOfDocument(doc({ forwarder_upload_id: 70 })), null);
@@ -137,7 +169,7 @@ test('customsAsks: the email asks only for what the two steps still wait for', (
     assert.deepEqual(asks([]), ['customsDraft', 'customsEntry']);
     assert.deepEqual(asks([draft(1, 'returned')]), ['customsDraft', 'customsEntry']);
     assert.deepEqual(asks([draft(1, 'waiting')]), []);
-    assert.deepEqual(asks([draft(1, 'approved')]), ['customsEntry']);
+    assert.deepEqual(asks([draft(1, 'approved')]), [], 'a draft is approved: the entry is optional, and is not asked for');
     assert.deepEqual(asks([entry(1, 'waiting')]), []);
     assert.deepEqual(asks([entry(1, 'returned')]), ['customsEntryAmended']);
     assert.deepEqual(asks([entry(1, 'approved')]), []);
@@ -150,6 +182,7 @@ test('containerAsks: the customs holder’s asks follow the steps when they were
     assert.deepEqual(FC.containerAsks(none, ['customs']), ['invoice', 'customsDraft', 'customsEntry']);
     assert.deepEqual(FC.containerAsks(none, ['customs'], CS.customsSteps([entry(1, 'returned')])), ['invoice', 'customsEntryAmended']);
     assert.deepEqual(FC.containerAsks(none, ['customs'], CS.customsSteps([entry(1, 'approved')])), ['invoice']);
+    assert.deepEqual(FC.containerAsks(none, ['customs'], CS.customsSteps([draft(1, 'approved')])), ['invoice']);
     assert.deepEqual(FC.containerAsks(none, ['freight'], CS.customsSteps([entry(1, 'returned')])), ['ecn', 'loadingDate', 'etd', 'invoice', 'photos', 'billOfLading'], 'never asked of a company that does not handle the customs');
 });
 

@@ -776,9 +776,10 @@ const CONTAINER_ASK_LABELS = Object.freeze({
     photos: 'Photos of the loading / 装柜照片',
     billOfLading: 'Bill of lading / 提单',
     customsDraft: 'Draft customs entry, for us to check before you lodge it, if you send one / 报关单草稿（如有，请在申报前交我方核对）',
-    customsEntry: 'The submitted customs entry, with its MRN / 已申报的报关单及其MRN号',
+    // 2026-12-02: no MRN is asked for with it (we read it off the document), and once a draft is approved it is not asked for at all.
+    customsEntry: 'The submitted customs entry (not needed once we have approved a draft) / 已申报的报关单（草稿经我方核准后则无需提交）',
     // 2026-12-01: after we asked for changes to the entry they sent.
-    customsEntryAmended: 'The amended customs entry, with its MRN / 修改后的报关单及其MRN号',
+    customsEntryAmended: 'The amended customs entry / 修改后的报关单',
 });
 
 // Our answer to a customs file (src/lib/customs-steps.js answerOf), as the email says it:
@@ -786,7 +787,8 @@ const CONTAINER_ASK_LABELS = Object.freeze({
 const CUSTOMS_ANSWER_WORDS = Object.freeze({
     draft_approved: {
         title: 'Draft customs entry approved / 报关单草稿已核准',
-        next: ['You can lodge the entry as drafted. Once it is lodged, upload the submitted entry with its MRN on the container’s page.', '请按此草稿申报。申报后，请在集装箱页面上传已申报的报关单及其 MRN 号。'],
+        // 2026-12-02: with the draft approved, the submitted entry is optional.
+        next: ['You can lodge the entry as drafted. Nothing more is needed from you: sending us the submitted entry afterwards is optional.', '请按此草稿申报。无需再提交其他资料：申报后是否上传已申报的报关单，由贵司决定。'],
         note: 'Our note / 我方备注',
     },
     draft_declined: {
@@ -801,7 +803,7 @@ const CUSTOMS_ANSWER_WORDS = Object.freeze({
     },
     entry_changes: {
         title: 'Customs entry: changes needed / 报关单需要修改',
-        next: ['Please amend the entry, then upload the amended entry with its MRN on the container’s page: we check it again.', '请修改报关单，然后在集装箱页面上传修改后的报关单及其 MRN 号，我方将再次核对。'],
+        next: ['Please amend the entry, then upload the amended entry on the container’s page: we check it again.', '请修改报关单，然后在集装箱页面上传修改后的报关单，我方将再次核对。'],
         note: 'What to change / 需修改内容',
     },
 });
