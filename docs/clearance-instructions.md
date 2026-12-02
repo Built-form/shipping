@@ -22,9 +22,9 @@ Built on the forwarder container page (`docs/forwarder-containers.md`): the cust
 | Country of origin | since 2026-11-25 (ShipLine): the **order's supplier's** country as JFPRO reads it (`GET /api/duty-rates` `suppliers[].countryCode`); only when JFPRO does not know that supplier, the product's main supplier's country, said on the row |
 | Commodity code | JFPRO product. Not editable in ShipLine since 2026-11-26. This server still checks only its shape (8 or 10 digits), not that it is JFPRO's: it cannot read JFPRO's products |
 | Cartons, net and gross weight | **the supplier's packing list when one was read for that product**, else ours: cartons from the order's units per carton, gross from the order's carton weight, net from JFPRO's net carton weight. The row says when the list's figures differ from ours |
-| Volume | the order's carton spec (as the container card derives it) |
+| Volume | since 2026-12-02 (ShipLine): **the packing list's** printed carton size (L×W×H cm ÷ 1,000,000) × its cartons, when every one of its rows for that product gives a size that reads; else our CBM a carton × the list's cartons; with no list, the order's carton spec (as the container card derives it). Said on the row with the weights when it differs from ours |
 | Duty percentage | since 2026-11-25 (ShipLine): JFPRO's **Duty rates, Import (UK)** for the commodity code AND the origin (`GET /api/duty-rates?market=GB`); no rate there = blank, to be filled. A whole-number percent. `clearance_duty_rates` (last sent, by code only) is still written on a send but no longer read to fill the sheet: one code pays different duty from different countries |
-| Value of goods | units × the order's unit price |
+| Value of goods | since 2026-12-02 (ShipLine): **the commercial invoice's** goods lines for that supplier and JF code (balance invoices on the INVOICES tab, each invoice number once, its latest read; a line's printed amount, else its qty × unit price). Units × the order's unit price only when the supplier's invoice does not bill the product, a line has no amount, or the invoice is not in USD (never converted); each said on the row. More than 5% from ours: still the invoice's, said on the row with ours |
 | Container cost | the freight booking's price when it is in dollars, else typed |
 | Cost of shipping | the cost shared by volume: cost ÷ total CBM (to two places) is a rate to four places; a row's share is the rate × its CBM, to the dollar. The same sum in ShipLine and here, with the same figures in both test files |
 
@@ -71,5 +71,5 @@ Rollback, once no deployed code reads them: `DROP VIEW portal_forwarder_clearanc
 - No tariff lookup: duty is what JFPRO's Duty rates hold for the code and the origin. A pair JFPRO lacks is filled there, not typed on the sheet.
 - No check here that a sent code or duty is JFPRO's: ShipLine's cells are read-only, and this server checks their shape only.
 - A supplier with two invoices in one container has both numbers on each of its rows; which line is on which invoice is not known.
-- The value is units × our order price, not the invoice's own total.
+- The value is the invoice's lines as the reader tied them to our JF codes: a line the reader could not tie to a JF code is not counted, and that product falls back to ours ("not on the invoice"). Charges billed beside the goods (freight, moulds) are never in the value.
 - Never run against a database or Front: the routes are unit-tested against a scripted connection; the view and the grant have not been applied anywhere.
