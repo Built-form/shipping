@@ -193,7 +193,7 @@ function registerFreightQuoteRoutes(app, deps) {
     async function loadForwarders(conn, ids = null) {
         if (ids && !ids.length) return [];
         const [rows] = await conn.query(
-            `SELECT id, name, notes, created_by_email, created_at, updated_at
+            `SELECT id, name, notes, send_invoice_reminders, created_by_email, created_at, updated_at
                FROM forwarders
               WHERE deleted_at IS NULL ${ids ? 'AND id IN (?)' : ''}
               ORDER BY name ASC, id ASC`,
@@ -211,6 +211,7 @@ function registerFreightQuoteRoutes(app, deps) {
             id: Number(r.id),
             name: r.name,
             notes: r.notes || null,
+            sendInvoiceReminders: Number(r.send_invoice_reminders) !== 0,
             contacts: contacts.filter(c => Number(c.forwarder_id) === Number(r.id))
                 .map(c => ({ id: Number(c.id), name: c.name || null, email: c.email })),
             createdAt: iso(r.created_at),
@@ -248,7 +249,7 @@ function registerFreightQuoteRoutes(app, deps) {
     }
 
     // ── GET /api/v1/forwarders ──────────────────────────────────────────────
-    // { forwarders: [{ id, name, notes, contacts: [{ id, name, email }], createdAt, updatedAt }] }
+    // { forwarders: [{ id, name, notes, sendInvoiceReminders, contacts: [{ id, name, email }], createdAt, updatedAt }] }
     app.get('/api/v1/forwarders', route('GET /forwarders', async (req, res) => {
         const forwarders = await withConnection(async (conn) => {
             try {
@@ -262,21 +263,22 @@ function registerFreightQuoteRoutes(app, deps) {
     }));
 
     // ── POST /api/v1/forwarders ─────────────────────────────────────────────
-    // Body { name, notes?, contacts: [{ name?, email }] } → { forwarder }
+    // Body { name, notes?, sendInvoiceReminders? (default true), contacts: [{ name?, email }] } → { forwarder }
     app.post('/api/v1/forwarders', route('POST /forwarders', async (req, res) => {
         refuseReadOnly(req);
         const v = F.validateForwarder(req.body);
         if (v.code) throw invalid(v);
+        const reminders = v.value.sendInvoiceReminders !== false;
         const forwarder = await withConnection(conn => inTransaction(conn, async () => {
             const [ins] = await conn.query(
-                'INSERT INTO forwarders (name, notes, created_by_email) VALUES (?, ?, ?)',
-                [v.value.name, v.value.notes, req.userEmail || null]
+                'INSERT INTO forwarders (name, notes, send_invoice_reminders, created_by_email) VALUES (?, ?, ?, ?)',
+                [v.value.name, v.value.notes, reminders ? 1 : 0, req.userEmail || null]
             );
             const id = Number(ins.insertId);
             await saveContacts(conn, id, v.value.contacts);
             await recordAudit(conn, {
                 entityType: 'forwarder', entityId: id, action: 'create',
-                before: null, after: v.value, userEmail: req.userEmail,
+                before: null, after: { ...v.value, sendInvoiceReminders: reminders }, userEmail: req.userEmail,
             });
             return loadForwarder(conn, id);
         }));
@@ -284,7 +286,8 @@ function registerFreightQuoteRoutes(app, deps) {
     }));
 
     // ── PATCH /api/v1/forwarders/:id ────────────────────────────────────────
-    // The whole forwarder again: { name, notes?, contacts } → { forwarder }
+    // The whole forwarder again: { name, notes?, sendInvoiceReminders?, contacts } → { forwarder }
+    // sendInvoiceReminders left out keeps what the forwarder had.
     app.patch('/api/v1/forwarders/:id(\\d+)', route('PATCH /forwarders/:id', async (req, res) => {
         refuseReadOnly(req);
         const id = Number(req.params.id);
@@ -292,12 +295,16 @@ function registerFreightQuoteRoutes(app, deps) {
         if (v.code) throw invalid(v);
         const forwarder = await withConnection(conn => inTransaction(conn, async () => {
             const before = await loadForwarder(conn, id);
-            await conn.query('UPDATE forwarders SET name = ?, notes = ? WHERE id = ?', [v.value.name, v.value.notes, id]);
+            const reminders = v.value.sendInvoiceReminders === null ? before.sendInvoiceReminders : v.value.sendInvoiceReminders;
+            await conn.query(
+                'UPDATE forwarders SET name = ?, notes = ?, send_invoice_reminders = ? WHERE id = ?',
+                [v.value.name, v.value.notes, reminders ? 1 : 0, id]
+            );
             await saveContacts(conn, id, v.value.contacts);
             await recordAudit(conn, {
                 entityType: 'forwarder', entityId: id, action: 'update',
-                before: { name: before.name, notes: before.notes, contacts: before.contacts.map(c => c.email) },
-                after: { name: v.value.name, notes: v.value.notes, contacts: v.value.contacts.map(c => c.email) },
+                before: { name: before.name, notes: before.notes, sendInvoiceReminders: before.sendInvoiceReminders, contacts: before.contacts.map(c => c.email) },
+                after: { name: v.value.name, notes: v.value.notes, sendInvoiceReminders: reminders, contacts: v.value.contacts.map(c => c.email) },
                 userEmail: req.userEmail,
             });
             return loadForwarder(conn, id);

@@ -63,7 +63,10 @@ test('validateForwarder: a name and at least one plain address, lower-cased, dup
     assert.deepEqual(ok.value, {
         name: 'DCG Logistics', notes: null,
         contacts: [{ name: 'Amy', email: 'amy@dcg.com' }, { name: null, email: 'ops@dcg.com' }],
+        sendInvoiceReminders: null,
     });
+    assert.equal(F.validateForwarder({ name: 'X', contacts: [{ email: 'a@b.com' }], sendInvoiceReminders: false }).value.sendInvoiceReminders, false);
+    assert.equal(F.validateForwarder({ name: 'X', contacts: [{ email: 'a@b.com' }], sendInvoiceReminders: 'no' }).field, 'sendInvoiceReminders');
     assert.equal(F.validateForwarder({ name: '', contacts: [{ email: 'a@b.com' }] }).field, 'name');
     assert.equal(F.validateForwarder({ name: 'X', contacts: [] }).field, 'contacts');
     assert.equal(F.validateForwarder({ name: 'X', contacts: [{ email: 'not an address' }] }).field, 'contacts[0].email');

@@ -234,7 +234,13 @@ function validateForwarder(body) {
         seen.add(email);
         contacts.push({ name: contactName.value, email });
     }
-    return { value: { name: name.value, notes: notes.value, contacts } };
+    // The "Send invoice reminders" tick box (forwarder-invoice-reminders.js).
+    // Left out = null: a new forwarder gets it ticked, an edited one keeps what
+    // it had (so a form that does not know the box changes nothing).
+    const raw = body.sendInvoiceReminders;
+    if (raw !== undefined && raw !== null && typeof raw !== 'boolean') return bad('sendInvoiceReminders', 'Send invoice reminders must be true or false.');
+    const sendInvoiceReminders = typeof raw === 'boolean' ? raw : null;
+    return { value: { name: name.value, notes: notes.value, contacts, sendInvoiceReminders } };
 }
 
 // ── delivery options and stock movements ────────────────────────────────────

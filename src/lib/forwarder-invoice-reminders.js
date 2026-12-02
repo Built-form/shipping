@@ -93,13 +93,15 @@ const invoiceSentSql = (jp, shipment, forwarder) => `EXISTS (SELECT 1 FROM ${jp}
  * The containers due, one row per container and forwarder. Two `?`: the first
  * and last ETA of the window (windowOf). Whether the forwarder was asked
  * before is not part of it: a container stays due, and is asked about again,
- * until its invoice is in.
+ * until its invoice is in. A forwarder whose "Send invoice reminders" box is
+ * unticked (forwarders.send_invoice_reminders = 0; the user, 2026-12-02) is
+ * never due.
  */
 function dueSql(jp) {
     return `SELECT c.shipment_id, c.forwarder_id, f.name AS forwarder_name, c.reference, c.mode, c.ecn, c.vessel_name,
                    DATE_FORMAT(c.eta, '%Y-%m-%d') AS eta, c.does_freight, c.does_delivery, c.does_customs
               FROM portal_forwarder_containers_v c
-              JOIN forwarders f ON f.id = c.forwarder_id AND f.deleted_at IS NULL
+              JOIN forwarders f ON f.id = c.forwarder_id AND f.deleted_at IS NULL AND f.send_invoice_reminders = 1
              WHERE c.link_source IN (${FULL_SOURCES.map(s => `'${s}'`).join(', ')})
                AND c.eta IS NOT NULL AND DATE(c.eta) BETWEEN ? AND ?
                AND c.arrived_on IS NULL

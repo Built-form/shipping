@@ -12,6 +12,7 @@ History: built 2026-11-30 as one email per container and forwarder, never repeat
 
 A container is **due** for one forwarder while all of this holds (`dueSql`, then `filedByUs`). It is read afresh on every run, so each condition also **stops** the reminders for that container the moment it no longer holds:
 
+- **The forwarder's "Send invoice reminders" box is ticked** (`forwarders.send_invoice_reminders`, on its form in ShipLine's Freight > Forwarders; the user, 2026-12-02). Ticked by default, for new forwarders and every one already listed. Unticked, it is never emailed, whatever its containers.
 - **The forwarder is attached to it**: it holds its freight, delivery or customs, so it has a full row of `portal_forwarder_containers_v` (the container is real, and on that forwarder's portal page). Each company bills its own part, so each is asked for its own invoice. A forwarder that sees the container for a payment only cannot upload, and is never asked.
 - **Its ETA is today or later, and at most 14 days away** (`DAYS_BEFORE_ETA`). The ETA is the one the container page shows: the member orders' first, else the container's own. A container with no ETA is never due. So the reminders for a container run from 14 days before its ETA to its ETA, and end there whether or not the invoice came.
 - **It has not arrived.**
