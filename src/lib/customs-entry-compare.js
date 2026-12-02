@@ -22,8 +22,11 @@
 // What counts as the same figure. Cartons and duty rates are exact.
 const { evidenceChecks, supplierKey } = require('./customs-entry-evidence');
 
+// Weight against OUR records: a gap of up to 1,000 kg is not raised (our carton
+// weights are estimates). The entry against the bills of lading stays tight
+// (customs-entry-evidence.js).
 const TOLERANCE = Object.freeze({
-    kg: Object.freeze({ abs: 0.5, rel: 0.005 }),
+    kg: Object.freeze({ abs: 1000, rel: 0 }),
     value: Object.freeze({ abs: 1, rel: 0.001 }),
 });
 
