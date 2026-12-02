@@ -435,3 +435,76 @@ test('a packed row carries the net weight of a carton as the list gives it (clea
     const c = comparePackingList([order()], pl([row({ grossWeightPerCarton: 12, netWeightPerCarton: 10.5 }), row({ netWeightPerCarton: null })]));
     assert.deepEqual(c.lines[0].packed.rows.map(r => r.netWeightPerCarton), [10.5, null]);
 });
+
+test('a row with no code of ours is placed by its lot, one row per order of a line on several orders', () => {
+    // Guilin Yoho UKHWYOHO-71 (container 334, list 109): the list prints the supplier's own codes and
+    // its own PO names ("Yoho-112"), but our lot beside them. HW0265 is one line of two orders
+    // (102 on YOHO-95, 60 on PO_00389H) packed as two rows; HW0109 two orders of 1,200 packed as two
+    // identical rows. Before, row 14 (10 cartons) fell off the sheet and HW0109 was not placed at all.
+    const orders = [
+        order({ id: 1, jf_code: 'HW0265', po_number: 'YOHO-95', lot_number: '0265002', quantity: 102, units_per_carton: 6 }),
+        order({ id: 2, jf_code: 'HW0265', po_number: 'PO_00389H', lot_number: '0055015', quantity: 60, units_per_carton: 6 }),
+        order({ id: 3, jf_code: 'HW0109', po_number: 'PO_00373H', lot_number: '0109008', quantity: 1200, units_per_carton: null }),
+        order({ id: 4, jf_code: 'HW0109', po_number: 'PO_00389H', lot_number: '0055015', quantity: 1200, units_per_carton: null }),
+        order({ id: 5, jf_code: 'HW0119', po_number: 'PO_00389H', lot_number: '0055015', quantity: 1200, units_per_carton: 10 }),
+    ];
+    const r = (code, po, lot, cartons, quantity) => row({ jfCode: code, poNumber: po, lotNumber: lot, cartons, quantity, description: code });
+    const c = comparePackingList(orders, pl([
+        r('HW-WH-44-BAR-CEDAR_10', 'Yoho-95', '0265002', 17, 102),
+        r('HW-WH-30-BAR-NAT_12', 'Yoho-111', '0109008', 150, 1200),
+        r('HW-WH-30-BAR-NAT_12', 'Yoho-112', '0055015', 150, 1200),
+        r('HW-WH-44-BAR-CEDAR_10', 'Yoho-112', '0055015', 10, 60),
+        r('HW-WH-4TIER-NAT_3', 'Yoho-112', '0055015', 120, 1200),
+    ]));
+    assert.equal(c.summary.notExpected, 0);
+    assert.equal(c.summary.missingFromPackingList, 0);
+    const got = Object.fromEntries(c.lines.map(l => [l.jfCode, [l.packed.cartons, l.packed.quantity, l.placedBy]]));
+    // A line says the weakest way any of its rows was placed: row 14 and row 12 by quantity (the lot
+    // narrowed nothing there), HW0119 by its lot (one line left on it, quantity and cartons agree).
+    assert.deepEqual(got, { HW0265: [27, 162, 'quantity'], HW0109: [300, 2400, 'quantity'], HW0119: [120, 1200, 'lot'] });
+    assert.match(c.lines.find(l => l.jfCode === 'HW0119').differences.find(d => d.field === 'productCode').message, /by lot number/);
+});
+
+test('a lot is never enough alone: the quantity must agree, and a lot on several lines only narrows', () => {
+    // The lot points at one order but the quantity is off: not placed by the lot (a misread lot
+    // never forces a match); nothing else places it either.
+    const off = comparePackingList(
+        [order({ id: 1, jf_code: 'JF0001', po_number: 'PO_A', lot_number: '0001', quantity: 100 }), order({ id: 2, jf_code: 'JF0002', po_number: 'PO_B', lot_number: '0002', quantity: 300 })],
+        pl([row({ jfCode: null, poNumber: null, lotNumber: '0001', quantity: 999, cartons: 7 })])
+    );
+    assert.equal(off.summary.notExpected, 1);
+    // One lot over a whole PO (three lines): the quantity decides among those three, never a line
+    // of the same quantity on another lot.
+    const lines = [
+        order({ id: 1, jf_code: 'JF0001', po_number: 'PO_A', lot_number: '0055015', quantity: 100, units_per_carton: null }),
+        order({ id: 2, jf_code: 'JF0002', po_number: 'PO_A', lot_number: '0055015', quantity: 200, units_per_carton: null }),
+        order({ id: 3, jf_code: 'JF0003', po_number: 'PO_A', lot_number: '0055015', quantity: 300, units_per_carton: null }),
+        order({ id: 4, jf_code: 'JF0004', po_number: 'PO_B', lot_number: '0077001', quantity: 200, units_per_carton: null }),
+    ];
+    const narrow = comparePackingList(lines, pl([row({ jfCode: null, poNumber: 'Supplier-1', lotNumber: '0055015', quantity: 200, cartons: 4 })]));
+    assert.equal(narrow.lines.find(l => l.jfCode === 'JF0002').placedBy, 'lot');
+    assert.equal(narrow.lines.find(l => l.jfCode === 'JF0004').status, 'missing');
+    // Two lines on the lot with the same quantity: still a tie, the row stays unplaced.
+    const tie = comparePackingList(
+        [...lines.slice(0, 3), order({ id: 5, jf_code: 'JF0005', po_number: 'PO_A', lot_number: '0055015', quantity: 200, units_per_carton: null })],
+        pl([row({ jfCode: null, poNumber: 'Supplier-1', lotNumber: '0055015', quantity: 200, cartons: 4 })])
+    );
+    assert.equal(tie.summary.notExpected, 1);
+});
+
+test('a row placed by its PO takes only that PO\'s orders of a line on two POs: the other is left for its own row', () => {
+    const c = comparePackingList(
+        [
+            order({ id: 1, jf_code: 'HW0265', po_number: 'YOHO-95', lot_number: null, quantity: 102, units_per_carton: 6 }),
+            order({ id: 2, jf_code: 'HW0265', po_number: 'PO_00389H', lot_number: null, quantity: 60, units_per_carton: 6 }),
+            order({ id: 3, jf_code: 'HW0001', po_number: 'PO_00390H', lot_number: null, quantity: 500, units_per_carton: 10 }),
+        ],
+        pl([
+            row({ jfCode: null, poNumber: 'Yoho-95', lotNumber: null, quantity: 102, cartons: 17 }),
+            row({ jfCode: null, poNumber: 'Yoho-112', lotNumber: null, quantity: 60, cartons: 10 }),
+        ])
+    );
+    const hw = c.lines.find(l => l.jfCode === 'HW0265');
+    assert.deepEqual([hw.packed.cartons, hw.packed.quantity, hw.placedBy], [27, 162, 'quantity']);
+    assert.equal(c.summary.notExpected, 0);
+});

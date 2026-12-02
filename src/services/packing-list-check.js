@@ -946,7 +946,7 @@ function compareGroup(orders, packed, matchMethod, placedBy = null) {
         const jf = baseJf(orders[0].jf_code) || orders[0].jf_code;
         const byPo = packed.some(p => norm(p.poNumber) && orders.some(o => norm(o.po_number) === norm(p.poNumber)));
         const how = placedBy === 'description' ? `description (${packed[0].matchedReason || 'the model'})`
-            : placedBy === 'cartons' ? 'its carton count' : placedBy === 'quantity' ? 'quantity' : placedBy === 'po' ? 'PO' : (byPo ? 'PO' : 'quantity');
+            : placedBy === 'cartons' ? 'its carton count' : placedBy === 'quantity' ? 'quantity' : placedBy === 'po' ? 'PO' : placedBy === 'lot' ? 'lot number' : (byPo ? 'PO' : 'quantity');
         const desc = packed[0].description ? ` ("${String(packed[0].description).slice(0, 60)}")` : '';
         const theirs = packed[0].jfCode ? `Their code ${packed[0].jfCode}, not ours` : 'No product code';
         add('productCode', 'warning', jf, packed[0].jfCode || null,
@@ -1176,55 +1176,110 @@ function compareDocuments(expectedOrders, documents) {
     const cartonsOf = orders => (orders.every(o => Number(o.units_per_carton) > 0)
         ? orders.reduce((s, o) => s + Math.ceil((Number(o.quantity) || 0) / Number(o.units_per_carton)), 0)
         : null);
+    // A line of several orders (one product on two POs, two lots) can be packed as one row per
+    // order (2026-12-02, Guilin Yoho list 109: HW0265 102 + 60 as two rows): a row takes the whole
+    // of what is left of a line, or one order of it. `open` holds each line's orders not yet
+    // placed; `taken` the rows placed on a line and how.
+    const open = new Map([...leftoverOrdersByJf].map(([jf, orders]) => [jf, [...orders]]));
+    const taken = new Map();
+    const units = () => [...open].flatMap(([jf, rest]) => (rest.length > 1
+        ? [{ jf, orders: rest }, ...rest.map(o => ({ jf, orders: [o] }))]
+        : [{ jf, orders: rest }]));
+    const take = (unit, p, by) => {
+        const t = taken.get(unit.jf) || { rows: [], by: [] };
+        t.rows.push(p);
+        t.by.push(by);
+        taken.set(unit.jf, t);
+        const rest = (open.get(unit.jf) || []).filter(o => !unit.orders.includes(o));
+        if (rest.length) open.set(unit.jf, rest); else open.delete(unit.jf);
+        dropPacked(p);
+    };
     const place = (byCartons) => {
+        let placed = 0;
         for (const p of [...packGroups.values()].flat().filter(x => !ourCode(x.jfCode))) {
-            const left = [...leftoverOrdersByJf.entries()];
+            const all = units();
+            const q = Number(p.quantity);
+            const ctn = Number(p.cartons);
+            // The lot printed beside the row (Guilin Yoho: "Yoho-112 / 0055015") is ours even when
+            // its PO name is not. One lot can cover a whole PO, so a lot only narrows: alone it
+            // places a row only when it points at one line and the quantity agrees.
+            const lot = normLot(p.lotNumber);
+            const onLot = lot ? all.filter(u => u.orders.every(o => normLot(o.lot_number) === lot)) : [];
+            const lotLines = uniq(onLot.map(u => u.jf));
             const po = norm(p.poNumber);
-            const onPo = po ? left.filter(([, orders]) => orders.some(o => norm(o.po_number) === po)) : [];
-            // Among the lines on the row's PO first, else among them all (as before).
+            const poLines = po ? [...open].filter(([, orders]) => orders.some(o => norm(o.po_number) === po)) : [];
+            const onPo = po ? all.filter(u => u.orders.some(o => norm(o.po_number) === po)) : [];
+            // Among all the units, narrowed to those on the row's lot, then to those on its PO,
+            // each time only when some are left. `byLot`: the lot ruled something out.
+            let byLot = false;
             const among = (test) => {
-                const near = onPo.length > 1 ? onPo.filter(test) : [];
-                return near.length ? near : left.filter(test);
+                let found = all.filter(test);
+                byLot = false;
+                if (lotLines.length > 1) {
+                    const near = found.filter(u => onLot.includes(u));
+                    if (near.length) { byLot = near.length < found.length; found = near; }
+                }
+                if (poLines.length > 1) {
+                    const near = found.filter(u => onPo.includes(u));
+                    if (near.length) found = near;
+                }
+                return found;
             };
-            let candidates = onPo;
-            let by = 'po';
+            // The same quantity in a very different number of cartons is another product
+            // (Guilin Yoho: 1,200 in 150 cartons is not our 1,200 in 120): refused when both
+            // counts are known and differ by more than 10%. Holds for the lot as for the quantity.
+            const cartonsAgree = (orders) => {
+                const ours = cartonsOf(orders);
+                return !(ctn > 0) || ours === null || !(ours > 0) || Math.abs(ctn - ours) / ours <= 0.1;
+            };
+            let candidates = [];
+            let by = null;
+            if (lotLines.length === 1 && q > 0) {
+                candidates = onLot.filter(u => qtyOf(u.orders) === q && cartonsAgree(u.orders));
+                by = 'lot';
+            }
+            if (candidates.length !== 1 && poLines.length === 1) {
+                // The PO's own orders of that one line: a line on two POs keeps the other for its row.
+                const [jf, orders] = poLines[0];
+                candidates = [{ jf, orders: orders.filter(o => norm(o.po_number) === po) }];
+                by = 'po';
+            }
             if (candidates.length !== 1) {
-                // The same quantity in a very different number of cartons is another product
-                // (Guilin Yoho: 1,200 in 150 cartons is not our 1,200 in 120): refused when both
-                // counts are known and differ by more than 10%.
-                const q = Number(p.quantity);
-                const ctn = Number(p.cartons);
-                const cartonsAgree = (orders) => {
-                    const ours = cartonsOf(orders);
-                    return !(ctn > 0) || ours === null || !(ours > 0) || Math.abs(ctn - ours) / ours <= 0.1;
-                };
-                candidates = q > 0 ? among(([, orders]) => qtyOf(orders) === q && cartonsAgree(orders)) : [];
-                by = 'quantity';
+                candidates = q > 0 ? among(u => qtyOf(u.orders) === q && cartonsAgree(u.orders)) : [];
+                by = byLot ? 'lot' : 'quantity';
             }
             if (candidates.length !== 1 && byCartons) {
-                const ctn = Number(p.cartons);
-                candidates = ctn > 0 ? among(([, orders]) => cartonsOf(orders) === ctn) : [];
+                candidates = ctn > 0 ? among(u => cartonsOf(u.orders) === ctn) : [];
                 by = 'cartons';
             }
             if (candidates.length !== 1) continue;
-            const [jf, orders] = candidates[0];
-            pushMatched(orders, [p], 'no_code', by);
-            leftoverOrdersByJf.delete(jf);
-            dropPacked(p);
+            take(candidates[0], p, by);
+            placed++;
         }
+        return placed;
     };
-    place(false);
-    place(true);
+    for (;;) {
+        if (place(false)) continue;
+        if (place(true)) continue;
+        break;
+    }
     // Last, the model's stored answer for a row still left (packing-description-match.js): the
-    // line it named, when that line is still unplaced. Never ahead of the PO, quantity or cartons.
-    // Several rows named for one line (a product on two POs packed as two rows) are placed together.
+    // line it named, when that line is still untouched. Never ahead of the lot, PO, quantity or
+    // cartons. Several rows named for one line (a product on two POs packed as two rows) are
+    // placed together.
     const named = groupBy([...packGroups.values()].flat().filter(x => !ourCode(x.jfCode) && x.matchedJfCode), x => baseJf(x.matchedJfCode));
     for (const [jf, rows] of named) {
-        const orders = leftoverOrdersByJf.get(jf);
-        if (!orders) continue;
-        pushMatched(orders, rows, 'no_code', 'description');
+        if (!open.has(jf) || taken.has(jf)) continue;
+        const orders = open.get(jf);
+        for (const p of rows) take({ jf, orders }, p, 'description');
+    }
+    // A line with rows placed is compared whole (all its orders, every row it took); placed the
+    // weakest way any of its rows was.
+    const STRENGTH = ['po', 'lot', 'quantity', 'cartons', 'description'];
+    for (const [jf, t] of taken) {
+        const weakest = t.by.reduce((a, b) => (STRENGTH.indexOf(b) > STRENGTH.indexOf(a) ? b : a));
+        pushMatched(leftoverOrdersByJf.get(jf), t.rows, 'no_code', weakest);
         leftoverOrdersByJf.delete(jf);
-        rows.forEach(dropPacked);
     }
 
     // Expected but not on any packing list.
