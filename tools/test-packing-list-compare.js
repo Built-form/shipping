@@ -254,6 +254,148 @@ test('a row with no product code matches by PO, else by a unique quantity, with 
     assert.equal(ambiguous.summary.missingFromPackingList, 2);
 });
 
+test('a supplier\'s own code is no code of ours: the row is matched as a row with no code', () => {
+    // Ningbo Yinzhou (container 316): "HW-CC-LINT-WASH_1" 3,024 SETS is our HW0471, the only line of 3,024.
+    const c = comparePackingList(
+        [order({ jf_code: 'HW0471', po_number: 'PO_00329H', quantity: 3024, units_per_carton: 72 }), order({ id: 2, jf_code: 'HW0001', po_number: 'PO_00330H', quantity: 10 })],
+        pl([row({ jfCode: 'HW-CC-LINT-WASH_1', poNumber: 'PO_00329H', quantity: 3024, cartons: 42, description: 'Washable Lint Roller' })])
+    );
+    const lint = c.lines.find(l => l.jfCode === 'HW0471');
+    assert.equal(lint.matchMethod, 'no_code');
+    assert.equal(lint.packed.cartons, 42);
+    assert.match(lint.differences.find(d => d.field === 'productCode').message, /HW-CC-LINT-WASH_1/);
+    assert.equal(c.summary.notExpected, 0);
+    // Our own codes still match by code, FQC and any spacing included.
+    const ours = comparePackingList([order({ jf_code: 'JF0001' })], pl([row({ jfCode: 'jf 0001' })]));
+    assert.equal(ours.lines[0].matchMethod, 'jf_po');
+    const hw = comparePackingList([order({ jf_code: 'HW0241', po_number: 'PO_00375H' })], pl([row({ jfCode: 'HW0241', poNumber: '00375H' })]));
+    assert.equal(hw.lines[0].matchMethod, 'jf_only');
+});
+
+test('a match by quantity alone is refused when the carton counts disagree', () => {
+    // Guilin Yoho (container 334): "HW-WH-30-BAR-NAT_12" 1,200 in 150 cartons is not our HW0119
+    // "HW-WH-4TIER-NAT_3" 1,200 in 120 cartons, though the quantities agree.
+    const c = comparePackingList(
+        [order({ id: 1, jf_code: 'HW0119', po_number: 'PO_00389H', quantity: 1200, units_per_carton: 10 })],
+        pl([row({ jfCode: 'HW-WH-30-BAR-NAT_12', poNumber: 'Yoho-112', quantity: 1200, cartons: 150 })])
+    );
+    assert.equal(c.summary.notExpected, 1);
+    assert.equal(c.summary.missingFromPackingList, 1);
+    // Within 10% (a part carton, a carton miscounted): still placed.
+    const close = comparePackingList(
+        [order({ id: 1, jf_code: 'HW0119', po_number: 'PO_00389H', quantity: 1200, units_per_carton: 10 })],
+        pl([row({ jfCode: null, poNumber: null, quantity: 1200, cartons: 130 })])
+    );
+    assert.equal(close.lines[0].matchMethod, 'no_code');
+    // No carton count on the row, or none of ours: the quantity alone, as before.
+    const noCount = comparePackingList(
+        [order({ id: 1, jf_code: 'HW0119', quantity: 1200, units_per_carton: null })],
+        pl([row({ jfCode: null, poNumber: null, quantity: 1200, cartons: 150 })])
+    );
+    assert.equal(noCount.lines[0].matchMethod, 'no_code');
+    // A match by PO is the PO's: never refused for its cartons.
+    const byPo = comparePackingList(
+        [order({ id: 1, jf_code: 'HW0207', po_number: 'PO_00357H', quantity: 51000, units_per_carton: 300 })],
+        pl([row({ jfCode: null, poNumber: 'PO_00357H', quantity: 5700, cartons: 19 })])
+    );
+    assert.equal(byPo.lines[0].matchMethod, 'no_code');
+});
+
+test('a row with no code our quantity cannot place is placed by its carton count, one candidate only', () => {
+    // Intco (container 331): one PO for four products, counted in pieces (450,000 PCS = our 9,000 boxes of 50).
+    const lines = [
+        order({ id: 1, jf_code: 'JF1240', po_number: 'PO_00343J', quantity: 9000, units_per_carton: 10 }),
+        order({ id: 2, jf_code: 'JF1264', po_number: 'PO_00343J', quantity: 8000, units_per_carton: 10 }),
+        order({ id: 3, jf_code: 'JF1265', po_number: 'PO_00343J', quantity: 7400, units_per_carton: 10 }),
+        order({ id: 4, jf_code: 'JF1266', po_number: 'PO_00343J', quantity: 6500, units_per_carton: 10 }),
+    ];
+    const c = comparePackingList(lines, pl([
+        row({ jfCode: null, poNumber: 'PO_00343J', quantity: 450000, unit: 'PCS', cartons: 900, description: 'JFA Black Diamond Pattern Gloves Extra Large 9g (box of 50)' }),
+        row({ jfCode: null, poNumber: 'PO_00343J', quantity: 800000, unit: 'PCS', cartons: 800, description: 'Novagrip Nitrile Exam Glove M4g black Medium' }),
+        row({ jfCode: null, poNumber: 'PO_00343J', quantity: 740000, unit: 'PCS', cartons: 740, description: 'Novagrip Nitrile Exam Glove M4g black Large' }),
+        row({ jfCode: null, poNumber: 'PO_00343J', quantity: 650000, unit: 'PCS', cartons: 650, description: 'Novagrip Nitrile Exam Glove M4g black Extra Large' }),
+    ]));
+    assert.deepEqual(c.lines.map(l => [l.jfCode, l.matchMethod, l.packed && l.packed.cartons]).sort(), [
+        ['JF1240', 'no_code', 900], ['JF1264', 'no_code', 800], ['JF1265', 'no_code', 740], ['JF1266', 'no_code', 650],
+    ]);
+    const gloves = c.lines.find(l => l.jfCode === 'JF1240');
+    assert.match(gloves.differences.find(d => d.field === 'productCode').message, /by its carton count/);
+    // Its quantity is in pieces: still a difference to see, never hidden by the match.
+    assert.ok(gloves.differences.some(d => d.field === 'quantity'));
+
+    // Two lines of the same carton count: too ambiguous, nothing placed.
+    const tie = comparePackingList(
+        [order({ id: 1, jf_code: 'JF0170', quantity: 3008, units_per_carton: 32 }), order({ id: 2, jf_code: 'JF1418', quantity: 3760, units_per_carton: 40 })],
+        pl([row({ jfCode: null, poNumber: null, quantity: 15040, cartons: 94 })])
+    );
+    assert.equal(tie.summary.notExpected, 1);
+    // A line with no units per carton has no carton count to match.
+    const unknown = comparePackingList([order({ jf_code: 'JF0170', quantity: 3008, units_per_carton: null })], pl([row({ jfCode: null, poNumber: null, quantity: 1, cartons: 94 })]));
+    assert.equal(unknown.summary.notExpected, 1);
+    // Once a row takes a line by quantity, the carton count picks among the lines left.
+    const after = comparePackingList(
+        [order({ id: 1, jf_code: 'JF0001', quantity: 100, units_per_carton: 50 }), order({ id: 2, jf_code: 'JF0002', quantity: 300, units_per_carton: 150 })],
+        pl([row({ jfCode: null, poNumber: null, quantity: 999, cartons: 2 }), row({ jfCode: null, poNumber: null, quantity: 100, cartons: 2 })])
+    );
+    assert.deepEqual(after.lines.map(l => [l.jfCode, l.status === 'unexpected' ? 'unexpected' : l.matchMethod]).sort(), [['JF0001', 'no_code'], ['JF0002', 'no_code']]);
+    // Every row's quantity is tried before any carton count: a later row's quantity is never
+    // lost to an earlier row's cartons.
+    const first = comparePackingList(
+        [order({ id: 1, jf_code: 'JF0001', quantity: 100, units_per_carton: 50 }), order({ id: 2, jf_code: 'JF0002', quantity: 300, units_per_carton: 100 })],
+        pl([row({ jfCode: null, poNumber: null, quantity: 999, cartons: 2 }), row({ jfCode: null, poNumber: null, quantity: 100, cartons: 2 })])
+    );
+    assert.match(first.lines.find(l => l.jfCode === 'JF0001').differences.find(d => d.field === 'productCode').message, /by quantity/);
+    // A part carton is a carton: 101 at 50 a carton is 3 cartons.
+    const part = comparePackingList([order({ jf_code: 'JF0001', quantity: 101, units_per_carton: 50 })], pl([row({ jfCode: null, poNumber: null, quantity: 5050, cartons: 3 })]));
+    assert.equal(part.lines[0].matchMethod, 'no_code');
+    // A line with units per carton of 0 has no carton count either.
+    const zero = comparePackingList([order({ jf_code: 'JF0001', quantity: 100, units_per_carton: 0 })], pl([row({ jfCode: null, poNumber: null, quantity: 1, cartons: Infinity })]));
+    assert.equal(zero.summary.notExpected, 1);
+});
+
+test('a row whose PO is on several lines is placed among those lines first', () => {
+    // PO X on two lines, the same quantity on another PO too: the row's PO decides.
+    const c = comparePackingList(
+        [
+            order({ id: 1, jf_code: 'JF0001', po_number: 'PO_X', quantity: 100 }),
+            order({ id: 2, jf_code: 'JF0002', po_number: 'PO_X', quantity: 200 }),
+            order({ id: 3, jf_code: 'JF0003', po_number: 'PO_Y', quantity: 100 }),
+        ],
+        pl([row({ jfCode: null, poNumber: 'PO_X', quantity: 100, cartons: 2 })])
+    );
+    assert.equal(c.lines.find(l => l.jfCode === 'JF0001').matchMethod, 'no_code');
+    assert.equal(c.lines.find(l => l.jfCode === 'JF0003').status, 'missing');
+});
+
+test('the reader asks for each row\'s printed CBM and its carton size in centimetres, with the unit it was printed in', () => {
+    const { RESPONSE_SCHEMA, SYSTEM_INSTRUCTION } = require('../src/services/packing-list-check');
+    const line = RESPONSE_SCHEMA.properties.lines.items;
+    for (const k of ['cbm', 'cartonDimensionsUnit']) {
+        assert.ok(line.required.includes(k), k);
+        assert.ok(line.properties[k], k);
+    }
+    assert.match(SYSTEM_INSTRUCTION, /convert/i);
+    assert.match(SYSTEM_INSTRUCTION, /never compute/i);
+    // The check carries both to ShipLine with each packed row; a read from before has neither.
+    const c = comparePackingList([order()], pl([row({ cbm: 0.048, cartonDimensionsCm: '40X20X30', cartonDimensionsUnit: 'mm' })]));
+    assert.equal(c.lines[0].packed.rows[0].cbm, 0.048);
+    assert.equal(c.lines[0].packed.rows[0].cartonDimensionsUnit, 'mm');
+    const old = comparePackingList([order()], pl([row()]));
+    assert.equal(old.lines[0].packed.rows[0].cbm, null);
+    assert.equal(old.lines[0].packed.rows[0].cartonDimensionsUnit, null);
+    // The unit as one of four, whatever the case; anything else is unknown. A CBM of 0 is none.
+    const odd = (u, cbm = 1) => comparePackingList([order()], pl([row({ cartonDimensionsUnit: u, cbm })])).lines[0].packed.rows[0];
+    assert.deepEqual(['CM', ' Mm ', 'M', 'inch', 'ft', ''].map(u => odd(u).cartonDimensionsUnit), ['cm', 'mm', 'm', 'in', null, null]);
+    assert.equal(odd('cm', 0).cbm, null);
+    assert.equal(odd('cm', '2.12').cbm, 2.12);
+});
+
+test('a code of ours that is not JF / HW and digits still matches by code', () => {
+    // AMF-MINI-BAG is one of our products: a code on the container's own lines is ours.
+    const c = comparePackingList([order({ jf_code: 'AMF-MINI-BAG' })], pl([row({ jfCode: 'AMF-MINI-BAG' })]));
+    assert.equal(c.lines[0].matchMethod, 'jf_po');
+});
+
 test('the same invoice on file twice is counted once: the supplier\'s own file, else the newest', () => {
     const doc = (packingListId, invoiceNumber, over = {}) => ({ packingListId, filename: `PL-${packingListId}.pdf`, extracted: pl([row()], { invoiceNumber }), ...over });
 

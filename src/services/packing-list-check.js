@@ -46,6 +46,7 @@ const { withGeminiRetry } = require('./supplier-email-check');
 const { recordAudit } = require('../lib/audit');
 const S = require('../lib/shipments');
 const PM = require('../lib/pl-match');
+const { matchByDescription } = require('./packing-description-match');
 
 // A line still on its way: what the supplier-portal matcher may suggest a
 // container for (src/lib/pl-match.js). Received or destroyed stock, and lines
@@ -90,7 +91,9 @@ For each line:
 - quantity: integer quantity on this row ("2500BOX" -> 2500). This is the TOTAL for the row, not per carton.
 - unit: the quantity unit as printed, uppercase: "BOX", "PKT", "PC", "PCS", "ROLL", "SET"...
 - grossWeightPerCarton / netWeightPerCarton: kg per carton (a leading "@" means per carton). If the document only gives a row total, divide by cartons. Null if absent.
-- cartonDimensionsCm: carton measurement as printed, e.g. "59.5X25X45". Values wrapped across lines ("@59.5X25X4" then "5") belong together -> "59.5X25X45". Null if absent.
+- cartonDimensionsCm: the carton's length X width X height IN CENTIMETRES, written "LXWXH", e.g. "59.5X25X45". If the document prints it in another unit, convert to centimetres (millimetres divided by 10, metres times 100, inches times 2.54): "595X250X450MM" -> "59.5X25X45", "0.6X0.4X0.3M" -> "60X40X30". Values wrapped across lines ("@59.5X25X4" then "5") belong together -> "59.5X25X45". Null if absent.
+- cartonDimensionsUnit: the unit the carton measurement was printed in: "cm", "mm", "m" or "in". When the document prints no unit, judge it from the size (a carton is usually 20 to 80 cm a side, so "595X250X450" is mm and "0.6X0.4X0.3" is m). Null if there is no measurement.
+- cbm: the row's volume in cubic metres AS PRINTED (a MEAS, CBM, VOLUME or M3 column), for all of the row's cartons. If it is printed per carton (a leading "@"), multiply by the row's cartons. Null if the row prints no volume: never compute it from the carton size.
 
 Also return the document-level fields: invoiceNumber, documentDate (YYYY-MM-DD), supplierName (the issuing company as printed), containerNumbers (any container / seal / B/L numbers printed), and the printed TOTAL row: totalCartons, totalQuantity, totalGrossWeightKg, totalNetWeightKg, totalCbm. Null any that are not printed — never compute a total yourself.
 
@@ -127,10 +130,13 @@ const RESPONSE_SCHEMA = {
                     grossWeightPerCarton: { type: ['number', 'null'] },
                     netWeightPerCarton: { type: ['number', 'null'] },
                     cartonDimensionsCm: { type: ['string', 'null'] },
+                    cartonDimensionsUnit: { type: ['string', 'null'] },
+                    cbm: { type: ['number', 'null'] },
                 },
                 required: [
                     'jfCode', 'poNumber', 'lotNumber', 'mfgDate', 'expDate', 'description', 'cartons',
                     'quantity', 'unit', 'grossWeightPerCarton', 'netWeightPerCarton', 'cartonDimensionsCm',
+                    'cartonDimensionsUnit', 'cbm',
                 ],
             },
         },
@@ -849,7 +855,7 @@ function sameSet(a, b) {
 }
 
 // Compares one matched group of order rows against one group of packing rows.
-function compareGroup(orders, packed, matchMethod) {
+function compareGroup(orders, packed, matchMethod, placedBy = null) {
     const differences = [];
     const add = (field, severity, expected, actual, message) => differences.push({ field, severity, expected, actual, message });
 
@@ -939,9 +945,12 @@ function compareGroup(orders, packed, matchMethod) {
     if (matchMethod === 'no_code') {
         const jf = baseJf(orders[0].jf_code) || orders[0].jf_code;
         const byPo = packed.some(p => norm(p.poNumber) && orders.some(o => norm(o.po_number) === norm(p.poNumber)));
+        const how = placedBy === 'description' ? `description (${packed[0].matchedReason || 'the model'})`
+            : placedBy === 'cartons' ? 'its carton count' : placedBy === 'quantity' ? 'quantity' : placedBy === 'po' ? 'PO' : (byPo ? 'PO' : 'quantity');
         const desc = packed[0].description ? ` ("${String(packed[0].description).slice(0, 60)}")` : '';
-        add('productCode', 'warning', jf, null,
-            `No product code on the packing-list row${desc}; matched to ${jf} by ${byPo ? 'PO' : 'quantity'} — check it is the same product.`);
+        const theirs = packed[0].jfCode ? `Their code ${packed[0].jfCode}, not ours` : 'No product code';
+        add('productCode', 'warning', jf, packed[0].jfCode || null,
+            `${theirs} on the packing-list row${desc}; matched to ${jf} by ${how} — check it is the same product.`);
     }
 
     return { expQty, packQty, expCtn, packCtn, differences };
@@ -983,8 +992,20 @@ function packedSummary(p) {
         // Read off the list with the gross weight; ShipLine fills a clearance row from it (2026-11-24).
         netWeightPerCarton: num(p.netWeightPerCarton),
         cartonDimensionsCm: p.cartonDimensionsCm || null,
+        // Since 2026-12-02 the reader gives the size in cm whatever it was printed in, says which
+        // unit that was, and copies the row's printed volume. Null on a read from before.
+        cartonDimensionsUnit: unitOfDims(p.cartonDimensionsUnit),
+        cbm: num(p.cbm) > 0 ? num(p.cbm) : null,
         description: p.description || null,
     };
+}
+
+/** The unit a carton size was printed in, one of cm / mm / m / in; null for anything else. */
+function unitOfDims(v) {
+    const u = String(v ?? '').trim().toLowerCase();
+    if (u === 'cm' || u === 'mm' || u === 'm') return u;
+    if (u === 'in' || u === 'inch' || u === 'inches' || u === '"') return 'in';
+    return null;
 }
 
 function worstSeverity(diffs) {
@@ -1086,16 +1107,25 @@ function compareDocuments(expectedOrders, documents) {
     };
     const orderGroups = groupBy(expectedOrders, o => `${baseJf(o.jf_code)}|${norm(o.po_number)}`);
     const packGroups = groupBy(packedRows, p => `${baseJf(p.jfCode)}|${norm(p.poNumber)}`);
+    // A code is ours when one of these lines carries it, or it is JF / HW and digits. Anything else is
+    // the supplier's own code (Guilin Yoho "HW-WH-30-BAR-NAT_12", Ningbo Yinzhou "HW-CC-LINT-WASH_1"):
+    // no code of ours, so the row is placed as a row with no code (2026-12-02; before, such a row
+    // matched nothing by code and was skipped as having one).
+    const expectedCodes = new Set(expectedOrders.map(o => baseJf(o.jf_code)).filter(Boolean));
+    const ourCode = s => { const b = baseJf(s); return b && (expectedCodes.has(b) || /^(JF|HW)\d+$/.test(b)) ? b : ''; };
 
     const lines = [];
-    const pushMatched = (orders, packed, matchMethod) => {
-        const c = compareGroup(orders, packed, matchMethod);
+    const pushMatched = (orders, packed, matchMethod, placedBy = null) => {
+        const c = compareGroup(orders, packed, matchMethod, placedBy);
         const severity = worstSeverity(c.differences);
         lines.push({
             lineKey: lineKeyFor(orders[0].jf_code, orders.map(o => o.po_number)),
             status: c.differences.some(d => d.severity !== 'info') ? 'mismatch' : 'match',
             severity,
             matchMethod,
+            // How a row with no code of ours was placed: po / quantity / cartons / description.
+            // Null for a match by code.
+            placedBy: matchMethod === 'no_code' ? placedBy : null,
             jfCode: baseJf(orders[0].jf_code) || orders[0].jf_code,
             poNumbers: uniq(orders.map(o => o.po_number)),
             productName: orders[0].product_name || packed[0].description || null,
@@ -1108,14 +1138,14 @@ function compareDocuments(expectedOrders, documents) {
     // Pass 1 — product code + PO.
     for (const [k, packed] of [...packGroups]) {
         const orders = orderGroups.get(k);
-        if (!orders || !baseJf(packed[0].jfCode)) continue;
+        if (!orders || !ourCode(packed[0].jfCode)) continue;
         pushMatched(orders, packed, 'jf_po');
         orderGroups.delete(k);
         packGroups.delete(k);
     }
 
     // Pass 2 — product code alone, across whatever is left of that code.
-    const leftoverPackByJf = groupBy([...packGroups.values()].flat().filter(p => baseJf(p.jfCode)), p => baseJf(p.jfCode));
+    const leftoverPackByJf = groupBy([...packGroups.values()].flat().filter(p => ourCode(p.jfCode)), p => ourCode(p.jfCode));
     const leftoverOrdersByJf = groupBy([...orderGroups.values()].flat(), o => baseJf(o.jf_code));
     for (const [jf, packed] of leftoverPackByJf) {
         const orders = leftoverOrdersByJf.get(jf);
@@ -1129,27 +1159,72 @@ function compareDocuments(expectedOrders, documents) {
         }
     }
 
-    // Pass 3 — rows with no product code. A supplier that prints only its own
-    // description ("Tape", 10,000 SET) still lines up when the row's PO, or
-    // failing that its quantity, points at exactly one expected line.
+    // Pass 3 — rows with no product code of ours. A supplier that prints only its own
+    // description ("Tape", 10,000 SET) or its own code still lines up when the row's PO,
+    // or failing that its quantity, points at exactly one expected line; then, for the
+    // rows still left, its carton count (2026-12-02): a supplier counting in pieces where
+    // we count boxes (Intco: 450,000 PCS = our 9,000 boxes) never matches by quantity, but
+    // ships the cartons we expect. The PO, when the row has one, narrows the candidates
+    // first. Our carton count is each line's quantity ÷ its units per carton, rounded up;
+    // a line without units per carton has none to match.
     const dropPacked = (p) => {
         const k = `${baseJf(p.jfCode)}|${norm(p.poNumber)}`;
         const rest = (packGroups.get(k) || []).filter(x => x !== p);
         if (rest.length) packGroups.set(k, rest); else packGroups.delete(k);
     };
-    for (const p of [...packGroups.values()].flat().filter(x => !baseJf(x.jfCode))) {
-        const left = [...leftoverOrdersByJf.entries()];
-        const po = norm(p.poNumber);
-        let candidates = po ? left.filter(([, orders]) => orders.some(o => norm(o.po_number) === po)) : [];
-        if (candidates.length !== 1) {
-            const q = Number(p.quantity);
-            candidates = q > 0 ? left.filter(([, orders]) => orders.reduce((s, o) => s + (Number(o.quantity) || 0), 0) === q) : [];
+    const qtyOf = orders => orders.reduce((s, o) => s + (Number(o.quantity) || 0), 0);
+    const cartonsOf = orders => (orders.every(o => Number(o.units_per_carton) > 0)
+        ? orders.reduce((s, o) => s + Math.ceil((Number(o.quantity) || 0) / Number(o.units_per_carton)), 0)
+        : null);
+    const place = (byCartons) => {
+        for (const p of [...packGroups.values()].flat().filter(x => !ourCode(x.jfCode))) {
+            const left = [...leftoverOrdersByJf.entries()];
+            const po = norm(p.poNumber);
+            const onPo = po ? left.filter(([, orders]) => orders.some(o => norm(o.po_number) === po)) : [];
+            // Among the lines on the row's PO first, else among them all (as before).
+            const among = (test) => {
+                const near = onPo.length > 1 ? onPo.filter(test) : [];
+                return near.length ? near : left.filter(test);
+            };
+            let candidates = onPo;
+            let by = 'po';
+            if (candidates.length !== 1) {
+                // The same quantity in a very different number of cartons is another product
+                // (Guilin Yoho: 1,200 in 150 cartons is not our 1,200 in 120): refused when both
+                // counts are known and differ by more than 10%.
+                const q = Number(p.quantity);
+                const ctn = Number(p.cartons);
+                const cartonsAgree = (orders) => {
+                    const ours = cartonsOf(orders);
+                    return !(ctn > 0) || ours === null || !(ours > 0) || Math.abs(ctn - ours) / ours <= 0.1;
+                };
+                candidates = q > 0 ? among(([, orders]) => qtyOf(orders) === q && cartonsAgree(orders)) : [];
+                by = 'quantity';
+            }
+            if (candidates.length !== 1 && byCartons) {
+                const ctn = Number(p.cartons);
+                candidates = ctn > 0 ? among(([, orders]) => cartonsOf(orders) === ctn) : [];
+                by = 'cartons';
+            }
+            if (candidates.length !== 1) continue;
+            const [jf, orders] = candidates[0];
+            pushMatched(orders, [p], 'no_code', by);
+            leftoverOrdersByJf.delete(jf);
+            dropPacked(p);
         }
-        if (candidates.length !== 1) continue;
-        const [jf, orders] = candidates[0];
-        pushMatched(orders, [p], 'no_code');
+    };
+    place(false);
+    place(true);
+    // Last, the model's stored answer for a row still left (packing-description-match.js): the
+    // line it named, when that line is still unplaced. Never ahead of the PO, quantity or cartons.
+    // Several rows named for one line (a product on two POs packed as two rows) are placed together.
+    const named = groupBy([...packGroups.values()].flat().filter(x => !ourCode(x.jfCode) && x.matchedJfCode), x => baseJf(x.matchedJfCode));
+    for (const [jf, rows] of named) {
+        const orders = leftoverOrdersByJf.get(jf);
+        if (!orders) continue;
+        pushMatched(orders, rows, 'no_code', 'description');
         leftoverOrdersByJf.delete(jf);
-        dropPacked(p);
+        rows.forEach(dropPacked);
     }
 
     // Expected but not on any packing list.
@@ -1186,6 +1261,8 @@ function compareDocuments(expectedOrders, documents) {
             jfCode: baseJf(packed[0].jfCode) || packed[0].jfCode || null,
             poNumbers: uniq(packed.map(p => p.poNumber)),
             productName: packed[0].description || null,
+            // No code of ours (none printed, or the supplier's own): a row the description may place.
+            noCodeOfOurs: !ourCode(packed[0].jfCode),
             expected: null,
             packed: { quantity: qty, cartons: ctn, unit: uniq(packed.map(p => p.unit)).join('/') || null, rows: packed.map(packedSummary) },
             differences: [{
@@ -1446,10 +1523,12 @@ async function storeAnalysis(conn, { id, row, parsed, modelUsed, userEmail = nul
     }
     const p = parsed;
     if (!Array.isArray(p.lines)) p.lines = [];
-    const comparison = await buildComparison(conn, {
-        container, supplierKey: row.supplier_key,
-        documents: [{ packingListId: id, filename: row.filename, extracted: p }],
-    });
+    const documents = [{ packingListId: id, filename: row.filename, extracted: p }];
+    let comparison = await buildComparison(conn, { container, supplierKey: row.supplier_key, documents });
+    // Rows still unplaced with no code of ours: asked once by description, the kept answers stored
+    // on the rows (extract_json) and the comparison made again with them (2026-12-02).
+    const kept = await matchByDescription(comparison, id, p);
+    if (kept.length) comparison = await buildComparison(conn, { container, supplierKey: row.supplier_key, documents });
     await conn.query(
         `UPDATE packing_lists
             SET status = 'succeeded', error_message = NULL, analyzed_at = NOW(),
@@ -1468,7 +1547,7 @@ async function storeAnalysis(conn, { id, row, parsed, modelUsed, userEmail = nul
     );
     await recordAudit(conn, {
         entityType: 'packing_list', entityId: id, action: 'packing_list_analyzed', before: null,
-        after: { modelUsed, rows: p.lines.length, ...comparison.summary, extractionOk: comparison.extractionCheck.ok },
+        after: { modelUsed, rows: p.lines.length, ...comparison.summary, extractionOk: comparison.extractionCheck.ok, matchedByDescription: kept.length },
         userEmail,
     });
     return { ok: true, summary: comparison.summary };

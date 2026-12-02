@@ -604,7 +604,9 @@ const TWO_COMPANIES = { 1: 1, 7: 1, 9: 9 };
 const twoCompanyLines = () => [
     line('324'),
     line('324', { id: 2, jf_code: 'JF0002', po_number: 'PO_00002J', quantity: 300 }),
-    line('326', { id: 3, jf_code: 'JF0230', po_number: 'MEDCO-13', quantity: 5454, supplier: 'Medco Saglik A.S.', po_supplier: 'Medco Saglik A.S.' }),
+    // 39 a carton: 140 cartons, as the document prints (a quantity match whose carton counts
+    // disagree by more than 10% is refused since 2026-12-02; the default 50 would make 110).
+    line('326', { id: 3, jf_code: 'JF0230', po_number: 'MEDCO-13', quantity: 5454, units_per_carton: 39, supplier: 'Medco Saglik A.S.', po_supplier: 'Medco Saglik A.S.' }),
 ];
 // No product code and no PO: the rows only line up by quantity.
 const medcoDoc = () => extracted([row({ jfCode: null, poNumber: null, quantity: 5454, cartons: 140 })], { supplierName: 'MEDCO SAĞLIK A.Ş.' });
