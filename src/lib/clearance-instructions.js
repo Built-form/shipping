@@ -153,4 +153,36 @@ function dutyRatesOf(rows) {
     return [...out.entries()];
 }
 
-module.exports = { MAX_ROWS, COMPANIES, HEADING, check, totalsOf, toCsv, titleOf, filenameOf, dutyRatesOf };
+// ── What must be on the container before the sheet is made ──────────────────
+// User, 2026-12-03: "Block clearance instructions csv generation if any PL or CI
+// is missing on the container ... all suppliers in the container". Each supplier
+// with lines on board needs a packing list READ (status succeeded) and a
+// commercial invoice (a balance invoice on the INVOICES tab) under any spelling
+// its lines use. Container 333: Foreu's invoice-and-packing-list PDF was filed as
+// an invoice only, and its row went out on our own cartons, weights and CBM.
+const docKey = v => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+const MISSING_WORDS = Object.freeze({
+    packing_list: 'no packing list',
+    packing_list_reading: 'packing list still being read',
+    commercial_invoice: 'no commercial invoice',
+});
+
+/** suppliers [{ supplierKey, supplierName, names }] (on board); packingLists [{ supplierKey, status }]
+ *  (live: not deleted, not replaced); invoices [{ supplierName }] (the container's balance invoices).
+ *  Returns only the suppliers short of something: [{ supplierKey, supplierName, missing }]. */
+function missingDocumentsOf({ suppliers = [], packingLists = [], invoices = [] } = {}) {
+    const billed = new Set(invoices.map(i => docKey(i.supplierName)).filter(Boolean));
+    return suppliers.map((s) => {
+        const lists = packingLists.filter(p => p.supplierKey === s.supplierKey);
+        const missing = [];
+        if (!lists.some(p => p.status === 'succeeded')) missing.push(lists.some(p => p.status === 'processing') ? 'packing_list_reading' : 'packing_list');
+        if (![s.supplierName, ...(s.names || [])].some(n => billed.has(docKey(n)))) missing.push('commercial_invoice');
+        return { supplierKey: s.supplierKey, supplierName: s.supplierName, missing };
+    }).filter(s => s.missing.length > 0);
+}
+
+function missingDocumentsText(missing) {
+    return missing.map(s => `${s.supplierName}: ${s.missing.map(m => MISSING_WORDS[m] || m).join(', ')}.`).join(' ');
+}
+
+module.exports = { MAX_ROWS, COMPANIES, HEADING, check, totalsOf, toCsv, titleOf, filenameOf, dutyRatesOf, missingDocumentsOf, missingDocumentsText };

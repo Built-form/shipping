@@ -40,13 +40,25 @@ The hand-made sheet, laid out to the character (`tools/test-clearance-instructio
 
 | Route | Answer |
 |---|---|
-| `GET /api/v1/shipments/:id/clearance-instructions` | `{ shipmentId, title, filename, canSend, customs: { forwarderId, name } \| null, dutyRates: { code: percent }, sent: [{ id, version, forwarderId, forwarderName, title, filename, containerCostUsd, totalCbm, rows, csv, status, sentAt, sentByEmail, sentTo }] }`, newest first. Any staff user |
-| `POST /api/v1/shipments/:id/clearance-instructions/preview` | `{ containerCostUsd, rows }` → `{ title, filename, csv, problems }`: the file as it would be sent, blanks and all. Writes nothing. Any staff user |
+| `GET /api/v1/shipments/:id/clearance-instructions` | `{ shipmentId, title, filename, canSend, customs: { forwarderId, name } \| null, dutyRates: { code: percent }, sent: [{ id, version, forwarderId, forwarderName, title, filename, containerCostUsd, totalCbm, rows, csv, status, sentAt, sentByEmail, sentTo }], missingDocuments: [{ supplierKey, supplierName, missing }] }`, newest first. Any staff user |
+| `POST /api/v1/shipments/:id/clearance-instructions/preview` | `{ containerCostUsd, rows }` → `{ title, filename, csv, problems }`: the file as it would be sent, blanks and all. Writes nothing. Any staff user. Refused while documents are missing (below) |
 | `POST /api/v1/shipments/:id/forwarder-notice` with `clearance: { containerCostUsd, rows }` | sends it: the same email, key and row as "Email forwarder" (`docs/forwarder-containers.md`), to whoever holds the `customs` duty (or `forwarderId`, which must hold it), with the container page's link and the file's name, never the file itself (since 2026-11-27), on the `freight_clearance_instructions` template. → `{ ok, outcome, noticeId, clearanceId, version }`. Admin and standard |
 
-Refusals of the send, beside the notice's own: `422 CLEARANCE_INCOMPLETE` (`problems: [{ row, field, message }]`, `allowedNext: ['fill']`; checked before anything is read) · `409 NO_CUSTOMS_HOLDER` (`allowedNext: ['pick']`) · `409 NOT_THEIR_DUTY` (`kind: 'clearance'`).
+Refusals of the send, beside the notice's own: `422 CLEARANCE_DOCUMENTS_MISSING` (below) · `422 CLEARANCE_INCOMPLETE` (`problems: [{ row, field, message }]`, `allowedNext: ['fill']`; checked before anything is read) · `409 NO_CUSTOMS_HOLDER` (`allowedNext: ['pick']`) · `409 NOT_THEIR_DUTY` (`kind: 'clearance'`).
 
 A row: `{ supplier, invoiceNumber, company: 'JFA' | 'HW', description, origin, cartons, unitType, netKg, grossKg, cbm, commodityCode, dutyPercent, valueUsd, jfCodes }`. `jfCodes` is kept with what was sent and is not on the file.
+
+## Packing lists and invoices first (2026-12-03)
+
+User: "Block clearance instructions csv generation if any PL or CI is missing on the container and prompt user to add it in (all suppliers in the container)". Found on container 333: Foreu's invoice-and-packing-list PDF was filed as an invoice only, so its row went out on our own cartons, weights and CBM.
+
+Every supplier with lines on board (`loadContainerSuppliers`, the PACKING LISTS tab's own list) needs:
+- a packing list **read** (live, not replaced, status `succeeded`). One still reading says so (`packing_list_reading`); one that failed counts as none (`packing_list`);
+- a commercial invoice: a live `balance_invoice` on the shipment's INVOICES tab whose supplier is any spelling the supplier's lines use (case and spaces aside) (`commercial_invoice`).
+
+Rule `CI.missingDocumentsOf`, reader `src/services/clearance-documents.js`. The GET says what is short (`missingDocuments`, empty when nothing is). The preview and the clearance send are refused with `422 CLEARANCE_DOCUMENTS_MISSING` (`missing`, `allowedNext: ['add_documents']`, the error naming each supplier). The container-details email is not held up. A version already sent can still be downloaded.
+
+Trap: an invoice filed under another company's name (prod container 311: "Dalian F.T.Z A2U Industrial" against lines of "A2U Corporation Limited") does not count, and the container is blocked until it is filed under the supplier's name.
 
 ## What is kept
 

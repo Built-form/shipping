@@ -87,7 +87,7 @@ const lockedOf = (shipment) => ({
 // (by default two orders holding what the shipment row says its orders hold).
 // `updated`: what an UPDATE of a proposal answers (rows changed), a number or
 // (sql, params) => number. `patch`: what writing the dates through PATCH's code does.
-function build(rules, { shipment = SHIP_ROW(), locked, env = { SUPPLIER_PORTAL_URL: 'https://portal.example' }, front, evidence, preapproveResult, proposals = [], members, updated = 1, patch } = {}) {
+function build(rules, { shipment = SHIP_ROW(), locked, env = { SUPPLIER_PORTAL_URL: 'https://portal.example' }, front, evidence, preapproveResult, proposals = [], members, updated = 1, patch, missingDocs = [] } = {}) {
     const routes = {};
     const app = Object.fromEntries(['get', 'post', 'delete', 'patch'].map(m => [m, (path, fn) => { routes[`${m.toUpperCase()} ${path}`] = fn; }]));
     const under = { ...lockedOf(shipment), ...(locked || {}) };
@@ -128,6 +128,7 @@ function build(rules, { shipment = SHIP_ROW(), locked, env = { SUPPLIER_PORTAL_U
         },
         readForwarderEvidence: async () => evidence || { events: new Map(), revisions: new Map() },
         logSentEmail: async (conn, fields) => { receipts.push(fields); },
+        readMissingDocuments: async () => missingDocs,
         log: { error() {}, warn() {} },
         env,
     });
@@ -1822,4 +1823,39 @@ test('clearance: the file can be had at any time, blanks and all, and having it 
     assert.ok(r.body.csv.includes('Roosin,,JFA,Burning Dressings JF1010,China,88,Carton,924,994.4,3.232,3005909900,2.50%,,3.23,,8272.00,'));
     assert.deepEqual(r.body.problems.map(x => x.field), ['containerCostUsd', 'invoiceNumber']);
     assert.equal(t.db.wrote(/^(INSERT|UPDATE)/).length, 0);
+});
+
+// User, 2026-12-03: "Block clearance instructions csv generation if any PL or CI is missing on the
+// container and prompt user to add it in (all suppliers in the container)".
+const SHORT = [
+    { supplierKey: 's:173', supplierName: 'Foreu Corporation', missing: ['packing_list'] },
+    { supplierKey: 's:9', supplierName: 'Roosin', missing: ['commercial_invoice'] },
+];
+const SHORT_REFUSAL = {
+    error: 'Add every supplier’s packing list and commercial invoice first. Foreu Corporation: no packing list. Roosin: no commercial invoice.',
+    code: 'CLEARANCE_DOCUMENTS_MISSING', missing: SHORT, allowedNext: ['add_documents'],
+};
+
+test('clearance: what the container is short of is said on the read, empty when nothing is', async () => {
+    const short = build(clearanceRules(), { shipment: WITH_BROKER(), missingDocs: SHORT });
+    assert.deepEqual((await short.call(CLEARANCE_LIST)).body.missingDocuments, SHORT);
+    assert.deepEqual((await build(clearanceRules(), { shipment: WITH_BROKER() }).call(CLEARANCE_LIST)).body.missingDocuments, []);
+});
+
+test('clearance: no file is made while a supplier on board has no packing list or commercial invoice', async () => {
+    const t = build(clearanceRules(), { shipment: WITH_BROKER(), missingDocs: SHORT });
+    const r = await t.call(CLEARANCE_PREVIEW, { body: SHEET() });
+    assert.deepEqual([r.status, r.body], [422, SHORT_REFUSAL]);
+    assert.equal(t.db.wrote(/^(INSERT|UPDATE)/).length, 0);
+});
+
+test('clearance: never sent while a supplier on board has no packing list or commercial invoice; the details email is not held up', async () => {
+    const t = build(clearanceRules(), { shipment: WITH_BROKER({ member_ext: 'seku6400902' }), missingDocs: SHORT });
+    const r = await t.call(NOTICE, { body: { sendKey: KEY, clearance: SHEET() } });
+    assert.deepEqual([r.status, r.body], [422, SHORT_REFUSAL]);
+    assert.equal(t.sent.length, 0);
+    assert.equal(t.db.wrote(/^(INSERT|UPDATE)/).length, 0);
+    const details = build(clearanceRules(), { shipment: WITH_BROKER({ member_ext: 'seku6400902' }), missingDocs: SHORT });
+    assert.equal((await details.call(NOTICE, { body: { sendKey: KEY } })).status, 200);
+    assert.equal(details.sent.length, 1);
 });

@@ -189,3 +189,42 @@ test('link only: an edited template is left alone and named; a missing or alread
     await runLinkOnly(edited);
     assert.equal(edited.asked.filter(a => /^UPDATE/.test(a.sql)).length, 1);
 });
+
+// ── What must be on the container before the sheet is made (user, 2026-12-03: "Block clearance
+// instructions csv generation if any PL or CI is missing on the container ... all suppliers in the
+// container"). Container 333: Foreu's invoice-and-packing-list PDF was filed as an invoice only, and
+// its row went out on our own cartons, weights and CBM.
+test('documents: every supplier on board needs a read packing list and a commercial invoice', () => {
+    const suppliers = [
+        { supplierKey: 's:37', supplierName: 'Hubei Qianjiang Kingphar Medical Material Co., Ltd', names: ['HUBEI  QIANJIANG KINGPHAR'] },
+        { supplierKey: 's:2', supplierName: 'Suzhou Sunmed Co.,Ltd.', names: ['Suzhou Sunmed Co.,Ltd.'] },
+        { supplierKey: 's:173', supplierName: 'Foreu Corporation', names: ['Foreu Corporation'] },
+        { supplierKey: 's:9', supplierName: 'Roosin Medical Co., Ltd', names: ['Roosin'] },
+    ];
+    const missing = CI.missingDocumentsOf({
+        suppliers,
+        packingLists: [
+            { supplierKey: 's:37', status: 'succeeded' }, { supplierKey: 's:2', status: 'failed' }, { supplierKey: 's:2', status: 'succeeded' },
+            { supplierKey: 's:9', status: 'processing' }, { supplierKey: 's:99', status: 'succeeded' },
+        ],
+        // Matched by any spelling the container's lines use, spaces and case aside; another company's never counts.
+        invoices: [{ supplierName: 'hubei qianjiang  kingphar' }, { supplierName: 'Suzhou Sunmed Co.,Ltd.' }, { supplierName: 'Foreu Corporation' }, { supplierName: 'DCG' }],
+    });
+    assert.deepEqual(missing, [
+        { supplierKey: 's:173', supplierName: 'Foreu Corporation', missing: ['packing_list'] },
+        { supplierKey: 's:9', supplierName: 'Roosin Medical Co., Ltd', missing: ['packing_list_reading', 'commercial_invoice'] },
+    ]);
+    assert.deepEqual(CI.missingDocumentsOf({ suppliers: [], packingLists: [], invoices: [] }), []);
+    // A list that failed to read is no list.
+    assert.deepEqual(CI.missingDocumentsOf({ suppliers: [suppliers[2]], packingLists: [{ supplierKey: 's:173', status: 'failed' }], invoices: [{ supplierName: 'Foreu Corporation' }] }),
+        [{ supplierKey: 's:173', supplierName: 'Foreu Corporation', missing: ['packing_list'] }]);
+});
+
+test('documents: said in one sentence per supplier', () => {
+    assert.equal(CI.missingDocumentsText([
+        { supplierKey: 's:173', supplierName: 'Foreu Corporation', missing: ['packing_list'] },
+        { supplierKey: 's:9', supplierName: 'Roosin', missing: ['packing_list_reading', 'commercial_invoice'] },
+        { supplierKey: 's:8', supplierName: 'Yoho', missing: ['packing_list', 'commercial_invoice'] },
+    ]), 'Foreu Corporation: no packing list. Roosin: packing list still being read, no commercial invoice. Yoho: no packing list, no commercial invoice.');
+    assert.equal(CI.missingDocumentsText([]), '');
+});

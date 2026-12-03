@@ -608,9 +608,20 @@ function registerForwarderContainerRoutes(app, deps) {
         patchShipment,
         readForwarderEvidence = defaultEvidence,
         logSentEmail = defaultLogSentEmail,
+        // What the container is short of before its clearance instructions can be made (2026-12-03).
+        readMissingDocuments = (conn, row) => require('./clearance-documents').readMissingDocuments(conn, row),
         log = defaultLog,
         env = process.env,
     } = deps;
+
+    // User, 2026-12-03: "Block clearance instructions csv generation if any PL or CI is missing on the
+    // container and prompt user to add it in (all suppliers in the container)". Neither the file nor the
+    // email is made until every supplier on board has a packing list read and a commercial invoice.
+    const refuseMissingDocuments = async (conn, row) => {
+        const missing = await readMissingDocuments(conn, row);
+        if (!missing.length) return;
+        throw new Fail(422, 'CLEARANCE_DOCUMENTS_MISSING', `Add every supplier’s packing list and commercial invoice first. ${CI.missingDocumentsText(missing)}`, { missing, allowedNext: ['add_documents'] });
+    };
 
     const route = (label, fn) => async (req, res) => {
         try {
@@ -979,6 +990,7 @@ function registerForwarderContainerRoutes(app, deps) {
         const out = await withConnection(async (conn) => {
             const row = await getShipment(conn, id);
             if (!row) throw new Fail(404, 'NO_SUCH_SHIPMENT', `Shipment ${id} not found.`);
+            if (sheet) await refuseMissingDocuments(conn, row);
 
             const claimed = await inTransaction(conn, async () => {
                 const { shipment, booking, owner, duties, forwarders } = await lockOwnership(conn, id);
@@ -1162,6 +1174,9 @@ function registerForwarderContainerRoutes(app, deps) {
             const title = CI.titleOf({ trackingRef: heldOf(row).ecn, reference: row.reference });
             return {
                 shipmentId: id, title, filename: CI.filenameOf(title), canSend: FC.mayDecide(req.userType),
+                // Each supplier on board still without a packing list read or a commercial invoice: while
+                // any is, the file is neither made nor sent.
+                missingDocuments: await readMissingDocuments(conn, row),
                 customs: holder ? { forwarderId: Number(holder.id), name: holder.name || null } : null,
                 dutyRates: Object.fromEntries(rates.map(r => [String(r.commodity_code), Number(r.duty_percent)])),
                 sent: sent.map(s => ({
@@ -1177,14 +1192,16 @@ function registerForwarderContainerRoutes(app, deps) {
 
     // ── POST /api/v1/shipments/:id/clearance-instructions/preview ───────────
     // Body { containerCostUsd, rows }. The file as it would be sent, blanks and
-    // all, with what still stops it going. Writes nothing: looking and
-    // downloading are always allowed, to any staff user.
+    // all, with what still stops it going. Writes nothing; any staff user. Refused
+    // (422 CLEARANCE_DOCUMENTS_MISSING) while a supplier on board has no packing
+    // list read or no commercial invoice (2026-12-03).
     app.post('/api/v1/shipments/:id(\\d+)/clearance-instructions/preview', route('POST /shipments/:id/clearance-instructions/preview', async (req, res) => {
         const id = Number(req.params.id);
         const sheet = CI.check(req.body);
         res.json(await withConnection(async (conn) => {
             const row = await getShipment(conn, id);
             if (!row) throw new Fail(404, 'NO_SUCH_SHIPMENT', `Shipment ${id} not found.`);
+            await refuseMissingDocuments(conn, row);
             const title = CI.titleOf({ trackingRef: heldOf(row).ecn, reference: row.reference });
             return {
                 title, filename: CI.filenameOf(title), problems: sheet.problems,
