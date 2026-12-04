@@ -229,6 +229,33 @@ test('kinds of document', () => {
     assert.equal(one('transfer', { ...ROW.transfer, direction: 'to_supplier' }).from, 'staff');
 });
 
+test('a forwarder\'s invoice our team filed by hand, under its name and with no id, is still the forwarder\'s', () => {
+    const inv = (over = {}, world = {}) => {
+        const f = one('payment-doc', { ...ROW['payment-doc'], supplier_name: 'Quick Freight', ...over }, world);
+        return [f.type, linksOf(f)];
+    };
+    const theirs = ['forwarder_invoice', { containers: [[319, null]], forwarders: [[7, null]] }];
+    assert.deepEqual(inv(), theirs);
+    // Another spelling of the same company.
+    assert.deepEqual(inv({ supplier_name: 'quick freight ltd' }), theirs);
+    // The name it is paid under on this container, which the Forwarders list does not have.
+    const payees = { payments: { forwarderPayees: [{ shipment_id: 319, forwarder_id: 7, supplier_name: 'QF Shipping' }] } };
+    assert.deepEqual(inv({ supplier_name: 'QF Shipping' }, payees), theirs);
+    assert.equal(inv({ supplier_name: 'QF Shipping', shipment_id: 320 }, payees)[0], 'supplier_invoice');
+    assert.equal(inv({ supplier_name: 'QF Shipping' })[0], 'supplier_invoice');
+    // A supplier with goods on board keeps its own paper, whatever the Forwarders list says.
+    const onBoard = { records: { orders: [order(11, 1, 319, { supplier: 'Quick Freight Co' })] } };
+    assert.deepEqual(inv({}, onBoard), ['supplier_invoice', { containers: [[319, null]], suppliers: [['Quick Freight', null]] }]);
+    assert.equal(inv({}, { records: { orders: [order(11, 1, 320, { supplier: 'Quick Freight' })] } })[0], 'forwarder_invoice');
+    // Not a forwarder we still list, not on a container, or not an invoice.
+    assert.equal(inv({}, { records: { forwarders: [{ id: 7, name: 'Quick Freight', deleted: 1 }] } })[0], 'supplier_invoice');
+    assert.equal(inv({ shipment_id: null })[0], 'supplier_invoice');
+    assert.deepEqual(inv({ doc_kind: 'remittance' }), ['payment_proof', { containers: [[319, null]], suppliers: [['Quick Freight', null]] }]);
+    // The id it was filed with decides first.
+    const two = { records: { forwarders: [{ id: 7, name: 'Quick Freight', deleted: 0 }, { id: 8, name: 'Other Freight', deleted: 0 }] } };
+    assert.deepEqual(inv({ forwarder_id: 8 }, two), ['forwarder_invoice', { containers: [[319, null]], forwarders: [[8, null]] }]);
+});
+
 test('every type a file can have is on the list the page is checked against, and none is there for nothing', () => {
     const seen = new Set();
     const see = (source, over = {}) => seen.add(one(source, { ...ROW[source], ...over }).type);

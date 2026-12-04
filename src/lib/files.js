@@ -24,6 +24,7 @@ const { isPiKey } = require('./pi-submissions');
 const { isPlKey } = require('./pl-submissions');
 const { isCiKey } = require('./ci-submissions');
 const { isOpenStage } = require('./shipments');
+const { sameCompany } = require('./forwarder-invoice-reminders');
 
 const ISO = "'%Y-%m-%dT%H:%i:%sZ'";
 const iso = (expr, as = 'at_iso') => `DATE_FORMAT(${expr}, ${ISO}) AS ${as}`;
@@ -141,9 +142,10 @@ const UPLOAD_TYPES = {
     invoice: 'forwarder_invoice', loading_photo: 'container_photo', bill_of_lading: 'bill_of_lading',
     customs_draft: 'customs_draft', customs_entry: 'customs_entry',
 };
-const paymentType = (r) => {
+// `forwarder`: whose invoice it is, when it is a forwarder's (invoiceForwarders, below).
+const paymentType = (r, forwarder) => {
     if (r.doc_kind === 'remittance') return 'payment_proof';
-    if (r.doc_kind === 'balance_invoice') return r.forwarder_id == null ? 'supplier_invoice' : 'forwarder_invoice';
+    if (r.doc_kind === 'balance_invoice') return forwarder == null ? 'supplier_invoice' : 'forwarder_invoice';
     return 'payment_paper';
 };
 
@@ -230,8 +232,8 @@ const SOURCES = Object.freeze({
             d.supplier_name, d.supplier_key, d.doc_kind,
             JSON_EXTRACT(d.extract_json, '$.invoiceNumber') AS invoice_number, JSON_EXTRACT(d.extract_json, '$.blRefs') AS bl_refs,
             JSON_EXTRACT(d.extract_json, '$.containerRefs') AS container_refs, JSON_EXTRACT(d.extract_json, '$.poRefs') AS po_refs, ${iso('d.created_at')}`,
-        file: r => ({ ...named(r), type: paymentType(r), from: r.forwarder_upload_id == null ? 'staff' : 'forwarder' }),
-        link: (r, L) => {
+        file: (r, x) => ({ ...named(r), type: paymentType(r, x.invoiceForwarder(r)), from: r.forwarder_upload_id == null ? 'staff' : 'forwarder' }),
+        link: (r, L, x) => {
             L.container(r.shipment_id);
             L.po(r.purchase_order_id);
             // supplier_payment_id is the transfer. payment_id is NOT: it is a
@@ -239,7 +241,8 @@ const SOURCES = Object.freeze({
             // the transfers'. It reaches a transfer only through a line that
             // pays it (paymentsOf, below).
             L.payment(r.supplier_payment_id);
-            if (r.forwarder_id == null) L.supplier(r.supplier_name); else L.forwarder(r.forwarder_id);
+            const forwarder = x.invoiceForwarder(r);
+            if (forwarder == null) L.supplier(r.supplier_name); else L.forwarder(forwarder);
             if (!L.placed()) for (const text of texts(r.po_refs)) L.poNumber(text, 'read');
         },
         refs: (r, R) => {
@@ -442,7 +445,7 @@ const RECORD_SQL = Object.freeze({
         (deleted_at IS NOT NULL) AS deleted FROM shipments`,
     drafts: 'SELECT id, name, container_number, shipment_id FROM draft_containers',
     purchaseOrders: 'SELECT id, po_number, supplier, kind FROM purchase_orders WHERE deleted_at IS NULL',
-    orders: `SELECT id, purchase_order_id, shipment_id, jf_code, status, external_container_number, awb_number
+    orders: `SELECT id, purchase_order_id, shipment_id, supplier, jf_code, status, external_container_number, awb_number
         FROM orders WHERE deleted_at IS NULL ORDER BY id`,
     lines: 'SELECT shipment_id, order_id FROM shipment_lines',
     forwarders: 'SELECT id, name, (deleted_at IS NOT NULL) AS deleted FROM forwarders',
@@ -452,6 +455,9 @@ const PAYMENT_SQL = Object.freeze({
     lines: `SELECT l.payment_id, l.target_kind, l.target_id, l.paid_with_json
         FROM supplier_payment_lines l JOIN supplier_payments p ON p.id = l.payment_id AND p.deleted_at IS NULL ORDER BY l.id`,
     extras: "SELECT id, source_kind, source_id FROM payment_extras WHERE deleted_at IS NULL AND source_kind = 'shipment_document'",
+    // The name each forwarder is paid under on a container (invoiceForwarders).
+    forwarderPayees: `SELECT DISTINCT shipment_id, forwarder_id, supplier_name FROM payment_extras
+        WHERE deleted_at IS NULL AND forwarder_id IS NOT NULL AND shipment_id IS NOT NULL`,
 });
 // What was read off customs documents, whoever sent them: staff files, uploads
 // and filed documents alike. Not the same query as the `customs-file` source.
@@ -516,11 +522,59 @@ function recordsOf({ shipments = [], drafts = [], purchaseOrders = [], orders = 
         if (s && isOpenStage(s.stage) && !isCancelled(s)) putIn(Number(l.order_id), Number(s.id));
     }
 
+    // The suppliers with goods in each container.
+    const suppliersIn = new Map();
+    for (const [orderId, inBoxes] of boxesOf) {
+        const supplier = clean(orderById.get(orderId).supplier);
+        if (!supplier) continue;
+        for (const box of inBoxes) suppliersIn.set(box, [...(suppliersIn.get(box) || []), supplier]);
+    }
+
     return {
+        suppliersIn: box => suppliersIn.get(box) || [],
         boxes, poById, poByNumber, forwarderById, boxesOf, container, isCancelled, ofReference, ofDraft,
         order: id => orderById.get(Number(id)) || null,
         ofOpenName: (name) => { const hits = openNames.get(fold(name)) || []; return hits.length === 1 ? hits[0] : null; },
         orders,
+    };
+}
+
+// ── Whose invoice ───────────────────────────────────────────────────────
+
+/**
+ * Answers, for a row of shipment_payment_documents, the forwarder it is from,
+ * or null: a supplier's. An invoice a forwarder emailed is uploaded by staff on
+ * the container's INVOICES tab under the forwarder's NAME, with no forwarder
+ * id (on 2026-12-03 that was every forwarder's invoice we held). So, in this
+ * order, as ShipLine's INVOICES tab (components/payments/forwarderInvoices.ts)
+ * and portal_forwarder_documents_v (2026-12-02_50) have it:
+ *   1. the id it was filed with (accepted from the portal);
+ *   2. a balance invoice on a container, filed under the name of a supplier
+ *      with goods on board, is that supplier's;
+ *   3. else one filed under the name a forwarder is paid under on that
+ *      container is that forwarder's;
+ *   4. else one filed under the name of a live forwarder on the Forwarders
+ *      list is that forwarder's.
+ * Names are compared as sameCompany does ("DCG" is "DCG Logistics Ltd").
+ */
+function invoiceForwarders(rec, payees = [], forwarders = []) {
+    const paidOn = new Map();
+    for (const p of payees) {
+        const box = rec.container(p.shipment_id);
+        if (box === null || p.forwarder_id == null || !clean(p.supplier_name)) continue;
+        paidOn.set(box, [...(paidOn.get(box) || []), { id: Number(p.forwarder_id), name: p.supplier_name }]);
+    }
+    const byId = (a, b) => a.id - b.id;
+    for (const list of paidOn.values()) list.sort(byId);
+    const listed = forwarders.filter(f => !Number(f.deleted) && clean(f.name)).map(f => ({ id: Number(f.id), name: f.name })).sort(byId);
+    return (r) => {
+        if (r.forwarder_id != null) return Number(r.forwarder_id);
+        const name = clean(r.supplier_name);
+        const box = rec.container(r.shipment_id);
+        if (r.doc_kind !== 'balance_invoice' || !name || box === null) return null;
+        if (rec.suppliersIn(box).some(s => sameCompany(s, name))) return null;
+        const hit = (paidOn.get(box) || []).find(p => sameCompany(p.name, name)) || listed.find(f => sameCompany(f.name, name));
+        return hit ? hit.id : null;
     };
 }
 
@@ -659,11 +713,12 @@ function buildIndex({ records, payments, sources, also = {}, checks = [], photoF
     const rec = recordsOf(records);
     const livePayments = new Set(payments.rows.map(p => Number(p.id)));
     const photoForwarder = new Map(photoForwarders.map(u => [Number(u.id), u.forwarder_id]));
+    const invoiceForwarder = invoiceForwarders(rec, payments.forwarderPayees, records.forwarders);
 
     const files = [];
     const docs = [];
     for (const [source, def] of Object.entries(SOURCES)) {
-        const x = { now, checks, photoForwarder, order: rec.order, also: also[source] || [] };
+        const x = { now, checks, photoForwarder, invoiceForwarder, order: rec.order, also: also[source] || [] };
         const newest = new Map();
         const rows = (sources[source] || []).map(row => ({ row, state: stateOf(source, row) })).filter(r => r.state);
         if (def.family) {
