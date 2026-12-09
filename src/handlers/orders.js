@@ -97,6 +97,7 @@ const { registerCustomsEntryRoutes } = require('../services/customs-entry-routes
 // The Files page: every stored document in one list (docs/files.md).
 const { registerFileRoutes } = require('../services/file-routes');
 const { registerNotionArchiveRoutes } = require('../services/notion-archive-routes');
+const { registerYearEndRoutes } = require('../services/year-end-routes');
 const { loadSupplierPaymentTargets } = require('../services/supplier-payment-targets');
 const { registerUiHintRoutes } = require('../services/ui-hint-routes');
 const extrasLib = require('../lib/payment-extras');
@@ -13160,6 +13161,11 @@ registerFileRoutes(app, {
     loadSupplierPaymentTargets,
     log,
 });
+
+// The year-end cut-off: what was received in a financial year and what was at
+// sea on its last day (docs/year-end.md). Reads, and one write: a person's
+// decision on a consignment the dates could not sort.
+registerYearEndRoutes(app, { withConnection, recordAuditStrict, log });
 
 // ── Serverless export ────────────────────────────────────────────────────
 const serverlessApp = serverless(app, {
