@@ -94,7 +94,7 @@ The server sends no money. ShipLine reads JFPRO's landed costs (`GET /api/landed
 - A line with no price anywhere is left out of the totals and counted as unpriced. It is never valued at zero.
 - If JFPRO cannot be read, the lists still show and the file is written with no values, saying so on its Method sheet.
 
-The file (`Year-end cut-off 30 Jun 2026.xlsx`) has eight sheets: In transit (what is counted: the carrier-proved ones and the ones a person included), To check (with each decision, who, when and why), Received in year, Near cut-off, Value by supplier, Line detail, Exceptions, Method.
+The file (`Year-end cut-off 30 Jun 2026.xlsx`) has ten sheets: In transit (what is counted: the carrier-proved ones and the ones a person included), To check (with each decision, who, when and why), Received in year, Near cut-off, In transit by supplier, In transit lines, Received by supplier, Received lines, Exceptions, Method. The "by supplier" sheets have one row for each supplier on each consignment; the "lines" sheets have every line behind them. Each pair adds up to its list's total.
 
 ## Known limits
 
