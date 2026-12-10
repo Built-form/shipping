@@ -90,7 +90,8 @@ The server sends no money. ShipLine reads JFPRO's landed costs (`GET /api/landed
     units the warehouse received  x  JFPRO's landed price per unit, for that product on that container
 
 - Units are ShipLine's. Where nothing is booked yet (still at sea) the ordered quantity is used. Units booked as not received are valued at nothing.
-- A line JFPRO does not have on that container is valued at the product's latest sea or road landed cost and marked `ESTIMATE`.
+- JFPRO often files a consignment under another number: the airway bill where ShipLine has none, a container number typed short, the sister container. A line not found under the consignment's own number is priced from the JFPRO line with the same product, PO and quantity (ordered or received; two order lines of one product and PO may share the line holding their total), if that container arrived within 120 days of the goods. A JFPRO line is used once, by the nearest date. The line says which number it was found under, and the consignment's notes (the Exceptions sheet) list it so that the number can be put right.
+- A line JFPRO has nowhere is valued at the product's latest sea or road landed cost and marked `ESTIMATE`.
 - A line with no price anywhere is left out of the totals and counted as unpriced. It is never valued at zero.
 - If JFPRO cannot be read, the lists still show and the file is written with no values, saying so on its Method sheet.
 
@@ -101,7 +102,8 @@ The file (`Year-end cut-off 30 Jun 2026.xlsx`) has ten sheets: In transit (what 
 - **"Received in year" is only as old as the receipts.** `order_receipts` starts in May 2026, so for the year ended 30 June 2026 that list is incomplete. From the year ending 30 June 2027 it is whole.
 - **Tracking stops refreshing once every order on a container is settled**, and rows are never deleted, so an old cut-off can be asked again and gives the same carrier dates.
 - **The landed price includes UK freight and duty**, some of it not yet incurred on the cut-off date. The file shows the supplier cost in USD and the value before duty beside it, for lines priced from their own container.
-- A container that is in ShipLine and not in JFPRO (or under another number there) is valued by estimate throughout, and says so.
+- A container that is in ShipLine and not in JFPRO under any number is valued by estimate throughout, and says so. For an air consignment that understates the air freight.
+- The match under another number is exact: a PO typed differently in JFPRO (`TAM-223` for `TAM-123`) or a quantity that differs (1,700 for 1,718) stays an estimate.
 - The mode comes from the shipment. A road consignment opened as SEA shows as sea unless its name says "road".
 
 ## Checked against production (read-only, 2026-12-09)
