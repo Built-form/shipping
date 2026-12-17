@@ -279,10 +279,11 @@ const SOURCES = Object.freeze({
     clearance: {
         from: () => 'shipment_clearance_instructions d JOIN freight_container_notices n ON n.id = d.notice_id',
         where: () => "n.status IN ('sent', 'sending')",
-        columns: `d.id, d.shipment_id, d.forwarder_id, d.version, d.filename, n.status, d.created_by_email, ${iso('d.created_at')}`,
+        columns: `d.id, d.shipment_id, d.forwarder_id, d.version, d.filename, n.status, d.withdrawn_at, d.created_by_email, ${iso('d.created_at')}`,
         linkColumns: 'd.csv',
         // sending: the mail service never answered, so it may or may not have gone.
-        state: r => own({ sent: 'filed', sending: 'unconfirmed' }, r.status),
+        // withdrawn (2026-12-17_10): taken off the forwarder's portal page; kept here as the record.
+        state: r => (r.withdrawn_at ? 'withdrawn' : own({ sent: 'filed', sending: 'unconfirmed' }, r.status)),
         family: r => `${r.shipment_id}|${r.forwarder_id}`,
         file: r => ({ name: clean(r.filename), contentType: CSV, by: clean(r.created_by_email), version: num(r.version), type: 'clearance_sheet' }),
         link: (r, L) => { L.container(r.shipment_id); L.forwarder(r.forwarder_id); },

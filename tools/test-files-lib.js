@@ -208,6 +208,9 @@ test('states of the other uploads and of a clearance sheet', () => {
     assert.deepEqual(['open', 'rejected', 'received', 'void'].map(status => one('telex-sub', { ...ROW['telex-sub'], status })?.state ?? null), ['waiting', 'rejected', null, null]);
     assert.deepEqual(['sent', 'withdrawn'].map(status => one('transfer', { ...ROW.transfer, status }).state), ['filed', 'withdrawn']);
     assert.deepEqual(['sent', 'sending', 'failed'].map(status => one('clearance', { ...ROW.clearance, status })?.state ?? null), ['filed', 'unconfirmed', null]);
+    // Withdrawn (2026-12-17): still listed for our team, said as withdrawn, whatever the email's status.
+    assert.deepEqual(['sent', 'sending'].map(status => one('clearance', { ...ROW.clearance, status, withdrawn_at: '2026-12-17 15:00:00' }).state), ['withdrawn', 'withdrawn']);
+    assert.match(F.listSql('clearance', '`jportal`'), /\bd\.withdrawn_at\b/);
 });
 
 test('a packing list put back to submitted shows as waiting, whatever packing_list_id it keeps', () => {

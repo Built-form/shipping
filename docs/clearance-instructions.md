@@ -60,6 +60,20 @@ Rule `CI.missingDocumentsOf`, reader `src/services/clearance-documents.js`. The 
 
 Trap: an invoice filed under another company's name (prod container 311: "Dalian F.T.Z A2U Industrial" against lines of "A2U Corporation Limited") does not count, and the container is blocked until it is filed under the supplier's name.
 
+## Withdrawing a sheet (2026-12-17)
+
+The user, after a version 1 went to the forwarder by accident: a sheet already sent can be withdrawn.
+
+`POST /api/v1/shipments/:id/clearance-instructions/:clearanceId/withdraw` (no body). Admin and standard, as for sending (`403 CANNOT_DECIDE` otherwise). → `{ ok, id, version, withdrawn: true }`. Refusals: `404 NO_SUCH_CLEARANCE` (not this container's) and `409 ALREADY_WITHDRAWN`, both `allowedNext: ['reload']`. Audited as `shipment_clearance_instructions` / `withdrawn`.
+
+- Sets `withdrawn_at` and `withdrawn_by_email` (migration `2026-12-17_10`). The row is **never deleted**: it is the record of what was emailed. Its version number stays taken, so the next sheet is never numbered like one already sent.
+- `portal_forwarder_clearance_v` leaves it out: the forwarder's portal page stops listing it, and its download link answers not found.
+- The GET lists it with `withdrawnAt` and `withdrawnByEmail`. The Files page lists it as `withdrawn`. The customs entry check (`sentSheet`) skips it and compares with the newest sheet that was not withdrawn.
+- The email cannot be called back. A forwarder who downloaded the file before it was withdrawn still has it.
+- There is no undo. To give it again, send a new version.
+
+Before this route, on 2026-12-17, prod row id 9 (container HMMU4141157, v1) was deleted by hand at the user's request. A backup of the row is in the user's Downloads folder.
+
 ## What is kept
 
 - `shipment_clearance_instructions`: one row per email that carried a sheet (`notice_id` unique), written in the transaction that claims the send, **before Front is called**: its `version`, `rows_json` and the file itself (`csv`, text in the row: no bucket). Whether it went is its notice's `status`: `sent`, `sending` (Front never answered: it may or may not have gone) or `failed` (Front refused; the same key sends again over the same row).
@@ -68,13 +82,15 @@ Trap: an invoice filed under another company's name (prod container 311: "Dalian
 
 ## The portal
 
-`portal_forwarder_clearance_v` (definer view, `2026-11-24_21`): the sheets whose email is marked **sent**: `id, shipment_id, forwarder_id, version, filename, csv, sent_at`. Granted to the portal's login by `2026-11-24_22` (SELECT on the view only; approved by the user 2026-11-24). The portal lists a container's sheets on its page, and that is the only place the forwarder gets the file: the email links to it. A send whose answer from SES never came stays `sending` and is **not** on the portal, though the email may have gone (before 2026-11-27 the attachment covered that). Until 2026-11-26 it gave a file only to a contact of the company it was sent to; since then to a contact of **any** forwarder attached to the container (freight, delivery or customs), with the container's other papers (`docs/forwarder-containers.md`, "A container's documents"). Never to a payment-only forwarder.
+`portal_forwarder_clearance_v` (definer view, `2026-11-24_21`, re-made by `2026-12-17_10` to leave out withdrawn sheets): the sheets whose email is marked **sent** and that are not withdrawn: `id, shipment_id, forwarder_id, version, filename, csv, sent_at`. Granted to the portal's login by `2026-11-24_22` (SELECT on the view only; approved by the user 2026-11-24). The portal lists a container's sheets on its page, and that is the only place the forwarder gets the file: the email links to it. A send whose answer from SES never came stays `sending` and is **not** on the portal, though the email may have gone (before 2026-11-27 the attachment covered that). Until 2026-11-26 it gave a file only to a contact of the company it was sent to; since then to a contact of **any** forwarder attached to the container (freight, delivery or customs), with the container's other papers (`docs/forwarder-containers.md`, "A container's documents"). Never to a payment-only forwarder.
 
 ## Rollout
 
 shipping first (migrations `2026-11-24_20` tables, `_21` view, `_22` grant, `_23` email template, then deploy), then the portal, then ShipLine. Each side stands without the next: a ShipLine without the routes offers nothing (`getClearanceInstructions` answers null on a missing route or `NOT_MIGRATED`); a portal without the view lists nothing and logs it. Until `_23` has run, the send dialog opens on another Freight template: run the migration before the first send.
 
 Link only (2026-11-27): migration `2026-11-27_50_clearance_link_only` rewords the stored template, which said "Please find attached", only where it still holds the seeded words; an edited one is named in the log and left for a person to check. Run it with the deploy that stops attaching, or the email says "attached" with nothing attached. Order: shipping (migrate, deploy), then ShipLine (its dialog's words only). The portal is unchanged.
+
+Withdraw (2026-12-17): shipping first: migrate `2026-12-17_10`, then `node tools/migrate.js --stage test --check-views` (it re-makes a view), then deploy. Then ShipLine. Until the migration has run, the GET and the withdraw route answer `503 NOT_MIGRATED`, so the migration goes before the deploy. The portal needs no change: it reads the view.
 
 Rollback, once no deployed code reads them: `DROP VIEW portal_forwarder_clearance_v; DROP TABLE shipment_clearance_instructions, clearance_duty_rates`. Nothing else refers to them.
 

@@ -633,7 +633,8 @@ function registerForwarderContainerRoutes(app, deps) {
             if (e instanceof S.ShipmentError) return res.status(e.status).json({ error: e.message, code: e.code, ...(e.payload || {}) });
             if (e && e.errno === ER_NO_SUCH_TABLE) return res.status(503).json(NOT_MIGRATED);
             // The answer's columns on a forwarder document (2026-12-01_31) are not on this server yet.
-            if (e && e.errno === 1054 && /review_status|decided_/i.test(String(e.sqlMessage || e.message || ''))) return res.status(503).json(NOT_MIGRATED);
+            // Nor the columns of a withdrawn clearance sheet (2026-12-17_10).
+            if (e && e.errno === 1054 && /review_status|decided_|withdrawn_/i.test(String(e.sqlMessage || e.message || ''))) return res.status(503).json(NOT_MIGRATED);
             log.error(`[${label}]`, e);
             res.status(500).json({ error: 'An internal error occurred.' });
         }
@@ -1165,7 +1166,8 @@ function registerForwarderContainerRoutes(app, deps) {
             const holder = customs && customs.forwarderId != null ? forwarders.get(Number(customs.forwarderId)) : null;
             const [sent] = await conn.query(
                 `SELECT c.id, c.forwarder_id, f.name AS forwarder_name, c.version, c.title, c.filename, c.container_cost_usd, c.total_cbm,
-                        c.rows_json, c.csv, c.created_by_email, n.status, n.sent_to, DATE_FORMAT(n.sent_at, ${ISO}) AS sent_at
+                        c.rows_json, c.csv, c.created_by_email, n.status, n.sent_to, DATE_FORMAT(n.sent_at, ${ISO}) AS sent_at,
+                        DATE_FORMAT(c.withdrawn_at, ${ISO}) AS withdrawn_at, c.withdrawn_by_email
                    FROM ${CLEARANCE_TABLE} c JOIN ${NOTICE_TABLE} n ON n.id = c.notice_id LEFT JOIN forwarders f ON f.id = c.forwarder_id
                   WHERE c.shipment_id = ? ORDER BY c.id DESC`,
                 [id]
@@ -1185,8 +1187,43 @@ function registerForwarderContainerRoutes(app, deps) {
                     rows: jsonList(s.rows_json), csv: s.csv,
                     // sending = Front never answered (it may or may not have gone); failed = Front refused it.
                     status: s.status, sentAt: s.sent_at || null, sentByEmail: s.created_by_email || null, sentTo: jsonList(s.sent_to),
+                    // Withdrawn (2026-12-17): taken off the forwarder's portal page; the row is kept.
+                    withdrawnAt: s.withdrawn_at || null, withdrawnByEmail: s.withdrawn_by_email || null,
                 })),
             };
+        }));
+    }));
+
+    // ── POST /api/v1/shipments/:id/clearance-instructions/:clearanceId/withdraw ──
+    // User, 2026-12-17, after a version 1 went to the forwarder by accident. Takes a
+    // sheet off the forwarder's portal page (portal_forwarder_clearance_v leaves it out).
+    // The row and its version number stay: it is the record of what was emailed, and
+    // the next sheet is never numbered like one already sent. The email itself cannot
+    // be called back. Admin and standard users, as for sending.
+    app.post('/api/v1/shipments/:id(\\d+)/clearance-instructions/:clearanceId(\\d+)/withdraw', route('POST /shipments/:id/clearance-instructions/:clearanceId/withdraw', async (req, res) => {
+        refuseCannotDecide(req);
+        const shipmentId = Number(req.params.id);
+        const clearanceId = Number(req.params.clearanceId);
+        const by = req.userEmail || null;
+        res.json(await withConnection(async (conn) => {
+            const [done] = await conn.query(
+                `UPDATE ${CLEARANCE_TABLE} SET withdrawn_at = UTC_TIMESTAMP(), withdrawn_by_email = ? WHERE id = ? AND shipment_id = ? AND withdrawn_at IS NULL`,
+                [by, clearanceId, shipmentId]
+            );
+            const [rows] = await conn.query(
+                `SELECT id, shipment_id, forwarder_id, version, filename, withdrawn_at FROM ${CLEARANCE_TABLE} WHERE id = ? AND shipment_id = ?`,
+                [clearanceId, shipmentId]
+            );
+            const row = rows[0];
+            if (!row) throw new Fail(404, 'NO_SUCH_CLEARANCE', 'Those clearance instructions are not on this container.', { allowedNext: ['reload'] });
+            if (done.affectedRows !== 1) throw new Fail(409, 'ALREADY_WITHDRAWN', 'Those clearance instructions were already withdrawn.', { allowedNext: ['reload'] });
+            await recordAudit(conn, {
+                entityType: CLEARANCE_TABLE, entityId: clearanceId, action: 'withdrawn',
+                before: { shipmentId, forwarderId: Number(row.forwarder_id), version: Number(row.version), filename: row.filename },
+                after: { withdrawnBy: by },
+                userEmail: by,
+            });
+            return { ok: true, id: clearanceId, version: Number(row.version), withdrawn: true };
         }));
     }));
 

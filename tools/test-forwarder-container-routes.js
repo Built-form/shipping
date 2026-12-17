@@ -1825,6 +1825,78 @@ test('clearance: the file can be had at any time, blanks and all, and having it 
     assert.equal(t.db.wrote(/^(INSERT|UPDATE)/).length, 0);
 });
 
+// User, 2026-12-17, after a version 1 went to the forwarder by accident: a sheet already sent
+// can be withdrawn. The row stays (it is what was emailed); the portal stops giving it.
+const CLEARANCE_WITHDRAW = 'POST /api/v1/shipments/:id(\\d+)/clearance-instructions/:clearanceId(\\d+)/withdraw';
+const withdrawRules = ({ updated = 1, row = { id: 5, shipment_id: 1214, forwarder_id: 3, version: 1, filename: 'Clearance Instructions - 339.csv', withdrawn_at: null } } = {}) => [
+    [/^UPDATE shipment_clearance_instructions SET withdrawn_at = UTC_TIMESTAMP\(\), withdrawn_by_email = \? WHERE id = \? AND shipment_id = \? AND withdrawn_at IS NULL$/, () => [{ affectedRows: updated }]],
+    [/^SELECT id, shipment_id, forwarder_id, version, filename, withdrawn_at FROM shipment_clearance_instructions WHERE id = \? AND shipment_id = \?$/, () => [row ? [row] : []]],
+];
+
+test('clearance withdraw: takes a sent sheet off the portal, keeps the row, says who, and audits it', async () => {
+    const t = build(withdrawRules(), { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_WITHDRAW, { params: { id: '1214', clearanceId: '5' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, { ok: true, id: 5, version: 1, withdrawn: true });
+    const upd = t.db.wrote(/^UPDATE shipment_clearance_instructions SET withdrawn_at/);
+    assert.equal(upd.length, 1);
+    assert.deepEqual(upd[0].params, ['ops@us.com', 5, 1214]);
+    // Never deleted: the row is the record of what was emailed.
+    assert.equal(t.db.wrote(/DELETE/).length, 0);
+    assert.equal(t.sent.length, 0);
+    assert.deepEqual(t.audits, [{
+        entityType: 'shipment_clearance_instructions', entityId: 5, action: 'withdrawn',
+        before: { shipmentId: 1214, forwarderId: 3, version: 1, filename: 'Clearance Instructions - 339.csv' },
+        after: { withdrawnBy: 'ops@us.com' },
+        userEmail: 'ops@us.com',
+    }]);
+});
+
+test('clearance withdraw: a role that may not decide is refused before anything is written', async () => {
+    const t = build(withdrawRules(), { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_WITHDRAW, { params: { id: '1214', clearanceId: '5' }, userType: 'accountant' });
+    assert.deepEqual([r.status, r.body.code], [403, 'CANNOT_DECIDE']);
+    assert.equal(t.db.asked.length, 0);
+    assert.equal(t.audits.length, 0);
+});
+
+test('clearance withdraw: one already withdrawn is refused 409 with reload, and not audited twice', async () => {
+    const t = build(withdrawRules({ updated: 0, row: { id: 5, shipment_id: 1214, forwarder_id: 3, version: 1, filename: 'x.csv', withdrawn_at: new Date('2026-12-17T15:00:00Z') } }), { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_WITHDRAW, { params: { id: '1214', clearanceId: '5' } });
+    assert.deepEqual([r.status, r.body.code, r.body.allowedNext], [409, 'ALREADY_WITHDRAWN', ['reload']]);
+    assert.equal(t.audits.length, 0);
+});
+
+test('clearance withdraw: a sheet that is not this container\'s is 404, and not audited', async () => {
+    const t = build(withdrawRules({ updated: 0, row: null }), { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_WITHDRAW, { params: { id: '1214', clearanceId: '99' } });
+    assert.deepEqual([r.status, r.body.code, r.body.allowedNext], [404, 'NO_SUCH_CLEARANCE', ['reload']]);
+    assert.equal(t.audits.length, 0);
+});
+
+test('clearance withdraw: before the migration, the missing column answers NOT_MIGRATED, not a 500', async () => {
+    const missing = Object.assign(new Error("Unknown column 'withdrawn_at' in 'field list'"), { errno: 1054, sqlMessage: "Unknown column 'withdrawn_at' in 'field list'" });
+    const t = build([[/withdrawn_at/, () => missing]], { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_WITHDRAW, { params: { id: '1214', clearanceId: '5' } });
+    assert.deepEqual([r.status, r.body.code], [503, 'NOT_MIGRATED']);
+});
+
+test('clearance: the read says which sheets were withdrawn, when and by whom', async () => {
+    const base = {
+        shipment_id: 1214, forwarder_id: 3, forwarder_name: 'DCG', title: '339', filename: 'Clearance Instructions - 339.csv',
+        container_cost_usd: '3450.00', total_cbm: '3.57', rows_json: '[]', csv: 'x', created_by_email: 'ops@us.com',
+        status: 'sent', sent_at: '2026-11-24T10:00:00Z', sent_to: '[]',
+    };
+    const sent = [
+        { ...base, id: 6, version: 2, withdrawn_at: null, withdrawn_by_email: null },
+        { ...base, id: 5, version: 1, withdrawn_at: '2026-12-17T15:00:00Z', withdrawn_by_email: 'boss@us.com' },
+    ];
+    const t = build(clearanceRules({ sent }), { shipment: WITH_BROKER() });
+    const r = await t.call(CLEARANCE_LIST);
+    assert.deepEqual(r.body.sent.map(s => [s.id, s.withdrawnAt, s.withdrawnByEmail]), [[6, null, null], [5, '2026-12-17T15:00:00Z', 'boss@us.com']]);
+    assert.match(t.db.asked.find(a => /FROM shipment_clearance_instructions c JOIN/.test(a.sql)).sql, /DATE_FORMAT\(c\.withdrawn_at, .*\) AS withdrawn_at, c\.withdrawn_by_email/);
+});
+
 // User, 2026-12-03: "Block clearance instructions csv generation if any PL or CI is missing on the
 // container and prompt user to add it in (all suppliers in the container)".
 const SHORT = [

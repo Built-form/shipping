@@ -383,13 +383,13 @@ async function findShipment(conn, { shipmentId = null, container = null } = {}) 
     return lines[0] ? findShipment(conn, { shipmentId: lines[0].shipment_id }) : null;
 }
 
-/** The newest clearance instructions that went (or may have gone) for the container; null when there are none. */
+/** The newest clearance instructions that went (or may have gone) for the container and were not withdrawn (2026-12-17_10); null when there are none. */
 async function sentSheet(conn, shipmentId) {
     try {
         const [rows] = await conn.query(
             `SELECT c.id, c.version, c.container_cost_usd, c.rows_json, n.status, DATE_FORMAT(n.sent_at, '%Y-%m-%d') AS sent_on
                FROM shipment_clearance_instructions c JOIN freight_container_notices n ON n.id = c.notice_id
-              WHERE c.shipment_id = ? AND n.status IN ('sent', 'sending')
+              WHERE c.shipment_id = ? AND n.status IN ('sent', 'sending') AND c.withdrawn_at IS NULL
               ORDER BY (n.status = 'sent') DESC, c.id DESC LIMIT 1`,
             [shipmentId]
         );
@@ -865,4 +865,5 @@ async function runCustomsEntryCheck(pool, { id, fetchFile, deadline = null } = {
 module.exports = {
     READ_MODEL, JUDGE_MODEL,
     readEntry, judgeEntry, judgeInput, assess, findShipment, loadBasis, loadEvidence, readBillsOfLading, runCustomsEntryCheck,
+    sentSheet,
 };
